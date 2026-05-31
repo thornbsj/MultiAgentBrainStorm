@@ -1,0 +1,7 @@
+.qoder/
+/backend/.env
+.vscode/
+frontend/node_modules
+frontend/dist
+/data
+__pycache__/

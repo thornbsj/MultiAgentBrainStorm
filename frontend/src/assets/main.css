@@ -1,0 +1,84 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background: #ffffff;
+  color: #1a202c;
+  height: 100vh;
+  overflow: hidden;
+}
+
+#app {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #f0f2f5;
+}
+::-webkit-scrollbar-thumb {
+  background: #c9cdd6;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #a0a8b8;
+}
+
+.btn {
+  padding: 8px 16px;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  transition: all 0.2s;
+}
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.btn-primary {
+  background: #4f9cf9;
+  color: white;
+}
+.btn-primary:hover:not(:disabled) {
+  background: #3d84e0;
+}
+.btn-success {
+  background: #52c41a;
+  color: white;
+}
+.btn-success:hover:not(:disabled) {
+  background: #43a015;
+}
+.btn-warning {
+  background: #fa8c16;
+  color: white;
+}
+.btn-warning:hover:not(:disabled) {
+  background: #d97706;
+}
+.btn-danger {
+  background: #ff4d4f;
+  color: white;
+}
+.btn-danger:hover:not(:disabled) {
+  background: #cf1322;
+}
+.btn-ghost {
+  background: transparent;
+  color: #5a6577;
+  border: 1px solid #c9cdd6;
+}
+.btn-ghost:hover:not(:disabled) {
+  background: #e5e7eb;
+  color: #111827;
+}

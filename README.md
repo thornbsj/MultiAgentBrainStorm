@@ -46,21 +46,21 @@ AIBrainStorm 是一个创新的**多Agent协同头脑风暴系统**，通过AI�
 ```mermaid
 graph TB
     subgraph "前端层"
-        Vue[Vue 3 + Vite]
-        G6[@antv/g6 图谱可视化]
-        Pinia[Pinia 状态管理]
+        Vue["Vue 3 + Vite"]
+        G6["@antv/g6 图谱可视化"]
+        Pinia["Pinia 状态管理"]
     end
     
     subgraph "后端层"
-        FastAPI[FastAPI REST/WebSocket]
-        LangGraph[LangGraph 状态机引擎]
-        LLM[DashScope LLM服务]
+        FastAPI["FastAPI REST/WebSocket"]
+        LangGraph["LangGraph 状态机引擎"]
+        LLM["DashScope LLM服务"]
     end
     
     subgraph "数据层"
-        KG[知识图谱持久化]
-        Logs[JSONL日志系统]
-        Config[Agent配置文件]
+        KG["知识图谱持久化"]
+        Logs["JSONL日志系统"]
+        Config["Agent配置文件"]
     end
     
     Vue --> FastAPI

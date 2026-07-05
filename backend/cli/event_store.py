@@ -82,6 +82,8 @@ class EventStore:
         total_prompt = 0
         total_completion = 0
         total_tokens = 0
+        total_cached = 0
+        total_cache_creation = 0
         calls_count = 0
 
         for event in self._llm_calls:
@@ -93,9 +95,15 @@ class EventStore:
                 total_tokens += token_usage.get("total_tokens", 0)
                 calls_count += 1
 
+            cache_info = data.get("cache_info", {})
+            total_cached += cache_info.get("cached_tokens", 0)
+            total_cache_creation += cache_info.get("cache_creation_input_tokens", 0)
+
         return {
             "prompt_tokens": total_prompt,
             "completion_tokens": total_completion,
             "total_tokens": total_tokens,
+            "cached_tokens": total_cached,
+            "cache_creation_tokens": total_cache_creation,
             "llm_calls": calls_count
         }

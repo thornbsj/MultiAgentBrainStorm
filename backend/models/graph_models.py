@@ -39,6 +39,8 @@ class GraphNode(BaseModel):
     agent_abstractions: List[Dict[str, Any]] = Field(default_factory=list)  # 各Agent的可复用性提炼
     eval_status: Optional[str] = None  # 评估状态：None(未处理) | "pending"(处理中) | "completed"(已完成)
     eval_completed_at: Optional[str] = None  # 评估完成时间（ISO格式）
+    is_representative: bool = False  # 是否为簇内代表性节点（标准轮按簇评估时选出）
+    cluster_conclusion: Optional[str] = None  # 复用性合并后的结论（标准轮簇级合并结果）
 
 
 class GraphEdge(BaseModel):

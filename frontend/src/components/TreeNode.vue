@@ -60,6 +60,14 @@ const props = defineProps({
   selectedNode: {
     type: Object,
     default: null
+  },
+  thresholdConfig: {
+    type: Object,
+    default: () => ({})
+  },
+  evalTOverall: {
+    type: Number,
+    default: 3.0
   }
 })
 
@@ -79,14 +87,20 @@ const getApprovalStatusClass = computed(() => {
     return 'host-approved'
   }
 
+  if (node.is_discarded) {
+    return 'rejected'
+  }
+
   const hasEvalScores = node.eval_scores && Object.keys(node.eval_scores).length > 0
 
   if (!hasEvalScores) {
     return 'pending'
   }
 
-  if (node.is_discarded) {
-    return 'rejected'
+  // 如果有阈值配置，使用阈值判定
+  if (Object.keys(props.thresholdConfig).length > 0) {
+    const passed = checkNodeThreshold(node, props.thresholdConfig, props.evalTOverall)
+    return passed ? 'approved' : 'rejected'
   }
 
   return 'approved'
@@ -99,18 +113,59 @@ const getApprovalStatusLabel = computed(() => {
     return '主持人创建'
   }
 
+  if (node.is_discarded) {
+    return '被舍弃'
+  }
+
   const hasEvalScores = node.eval_scores && Object.keys(node.eval_scores).length > 0
 
   if (!hasEvalScores) {
     return '待审批'
   }
 
-  if (node.is_discarded) {
-    return '被舍弃'
+  // 如果有阈值配置，使用阈值判定
+  if (Object.keys(props.thresholdConfig).length > 0) {
+    const passed = checkNodeThreshold(node, props.thresholdConfig, props.evalTOverall)
+    return passed ? '通过审批' : '未达阈值'
   }
 
   return '通过审批'
 })
+
+// 阈值判定函数（与标准轮逻辑一致）
+function checkNodeThreshold(node, thresholds, overallThreshold) {
+  if (!node.eval_scores || !node.eval_scores.dimension_averages) {
+    return true // 无评分数据，保留
+  }
+  
+  const dimAverages = node.eval_scores.dimension_averages
+  
+  let allPassed = true
+  let sumForOverall = 0
+  let countForOverall = 0
+  
+  for (const [dimKey, threshold] of Object.entries(thresholds)) {
+    // 边缘情况：节点缺失此维度评分，跳过
+    if (dimAverages[dimKey] === undefined || dimAverages[dimKey] === null) {
+      continue
+    }
+    
+    // 该维度分数低于阈值，判定不通过
+    if (dimAverages[dimKey] < threshold) {
+      allPassed = false
+    }
+    
+    // 计入总体平均分
+    sumForOverall += dimAverages[dimKey]
+    countForOverall++
+  }
+  
+  // 计算实际有分数的维度平均分
+  const overallAverage = countForOverall > 0 ? sumForOverall / countForOverall : 0
+  
+  // 严格AND判定：所有维度均需达标 且 总体平均分≥阈值
+  return allPassed && overallAverage >= overallThreshold
+}
 
 function typeLabel(type) {
   return { topic: '主题', subtopic: '子主题', conclusion: '结论' }[type] || type
@@ -240,6 +295,12 @@ function toggleCollapse() {
 .approval-status-badge.host-approved {
   background: #dbeafe;
   color: #4f9cf9;
+}
+
+/* 未达阈值样式（与rejected相同） */
+.approval-status-badge.rejected {
+  background: #fee2e2;
+  color: #ff4d4f;
 }
 
 .node-label {

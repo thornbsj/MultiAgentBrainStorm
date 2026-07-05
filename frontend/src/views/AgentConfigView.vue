@@ -116,19 +116,66 @@
         <h4>技能清单</h4>
         <pre class="skills-display">{{ selectedAgent.skills_manifest }}</pre>
       </div>
+
+      <!-- 标准轮 Agent 评分维度分配 -->
+      <div v-if="selected.phase === 'conv'" class="dimensions-section">
+        <div class="dimensions-header">
+          <h4>评分维度分配</h4>
+          <button class="btn-dim-edit" @click="showDimDialog = true" :disabled="isSessionRunning">
+            配置维度
+          </button>
+        </div>
+        <div class="dimensions-display">
+          <span v-if="!selectedAgent.eval_dimension_keys || selectedAgent.eval_dimension_keys.length === 0" class="dim-all">
+            全部维度（未指定）
+          </span>
+          <span v-else class="dim-tags">
+            <span
+              v-for="key in selectedAgent.eval_dimension_keys"
+              :key="key"
+              class="dim-tag"
+            >{{ getDimLabel(key) }}</span>
+          </span>
+        </div>
+        <p v-if="isSessionRunning" class="dim-locked-hint">会话运行中，无法修改</p>
+      </div>
     </div>
+
+    <!-- 评分维度分配弹窗 -->
+    <AgentDimensionDialog
+      :visible="showDimDialog"
+      :agent="selectedAgent"
+      :all-dimensions="allDimensions"
+      :phase="selected.phase"
+      @close="showDimDialog = false"
+      @saved="handleDimSaved"
+    />
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { useAgentsStore } from '../stores/agents.js'
+import { useSessionStore } from '../stores/session.js'
 import { useAvatarCache } from '../composables/useAvatarCache.js'
+import { dimensionApi } from '../api/index.js'
+import AgentDimensionDialog from '../components/AgentDimensionDialog.vue'
+import { createLogger } from '@/utils/logger'
+
+const logger = createLogger('AgentConfig')
 
 const agentsStore = useAgentsStore()
+const sessionStore = useSessionStore()
 const { avatarUrl } = useAvatarCache()
 // selected 同时记录所属阶段（div/conv）和 id，因同 id 可能同时存在于两个阶段但配置不同
 const selected = ref({ phase: null, id: null })
+
+// 评分维度弹窗状态
+const showDimDialog = ref(false)
+// 全量评价维度（从 eval_dimensions.json 加载）
+const allDimensions = ref([])
+
+const isSessionRunning = computed(() => sessionStore.status === 'running' || sessionStore.status === 'paused')
 
 const selectedAgent = computed(() => {
   if (!selected.value.phase || !selected.value.id) return null
@@ -136,7 +183,28 @@ const selectedAgent = computed(() => {
   return list.find(a => a.id === selected.value.id) || null
 })
 
-onMounted(() => agentsStore.fetchAgents())
+onMounted(async () => {
+  agentsStore.fetchAgents()
+  await loadDimensions()
+})
+
+async function loadDimensions() {
+  try {
+    const resp = await dimensionApi.get()
+    allDimensions.value = (resp.data.dimensions || []).map(d => ({ ...d }))
+  } catch (e) {
+    logger.error('加载评分维度失败:', e)
+  }
+}
+
+function getDimLabel(key) {
+  const dim = allDimensions.value.find(d => d.key === key)
+  return dim ? dim.label : key
+}
+
+function handleDimSaved() {
+  // 保存成功后无需额外操作，store 已更新
+}
 
 function isSelected(phase, id) {
   return selected.value.phase === phase && selected.value.id === id
@@ -287,5 +355,64 @@ function onAvatarError(e) { e.target.style.display = 'none' }
   border-radius: 6px; padding: 12px; color: #1a202c;
   font-size: 13px; font-family: monospace; white-space: pre-wrap;
   max-height: 300px; overflow-y: auto;
+}
+
+/* 评分维度分配 */
+.dimensions-section { margin-top: 4px; }
+.dimensions-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.dimensions-header h4 { font-size: 13px; color: #5a6577; margin: 0; }
+.btn-dim-edit {
+  background: transparent;
+  border: 1px solid #e2e6ec;
+  border-radius: 4px;
+  color: #4f9cf9;
+  font-size: 11px;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.btn-dim-edit:hover:not(:disabled) {
+  border-color: #4f9cf9;
+  background: rgba(79, 156, 249, 0.05);
+}
+.btn-dim-edit:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.dimensions-display {
+  background: #ffffff;
+  border: 1px solid #e2e6ec;
+  border-radius: 6px;
+  padding: 10px 12px;
+  min-height: 36px;
+}
+.dim-all {
+  font-size: 12px;
+  color: #8896ab;
+  font-style: italic;
+}
+.dim-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dim-tag {
+  background: #e8f0fe;
+  border: 1px solid #93c5fd;
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: #4f9cf9;
+  font-weight: 500;
+}
+.dim-locked-hint {
+  font-size: 11px;
+  color: #f59e0b;
+  margin: 6px 0 0;
 }
 </style>

@@ -1,5 +1,6 @@
 """CLI 内部数据模型和配置"""
 
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -13,13 +14,15 @@ class CLIMode(Enum):
 @dataclass
 class CLIConfig:
     host: str = "localhost"
-    port: int = 8001
+    port: int = int(os.environ.get("BACKEND_PORT", "8001"))
     mode: CLIMode = CLIMode.DEBUG
     topic: Optional[str] = None
     topic_description: Optional[str] = None
     warm_start_anchors: Optional[str] = None
     attach: bool = False
     no_color: bool = False
+    auto_mode: bool = False
+    enable_explicit_cache: bool = True
 
     @property
     def base_url(self) -> str:

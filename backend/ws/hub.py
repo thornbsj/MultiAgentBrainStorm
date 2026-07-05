@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from typing import Set
+from typing import Dict, Optional, Set
 
 from fastapi import WebSocket
 
@@ -13,14 +13,18 @@ class ConnectionManager:
 
     def __init__(self) -> None:
         self._active: Set[WebSocket] = set()
+        self._heartbeat_task: Optional[asyncio.Task] = None
+        self._missed: Dict[WebSocket, int] = {}
 
     async def connect(self, websocket: WebSocket) -> None:
         await websocket.accept()
         self._active.add(websocket)
+        self._missed[websocket] = 0
         logger.info(f"WS connected, total={len(self._active)}")
 
     def disconnect(self, websocket: WebSocket) -> None:
         self._active.discard(websocket)
+        self._missed.pop(websocket, None)
         logger.info(f"WS disconnected, total={len(self._active)}")
 
     async def broadcast(self, message: dict) -> None:
@@ -44,6 +48,58 @@ class ConnectionManager:
         text = json.dumps(message, ensure_ascii=False)
         await websocket.send_text(text)
 
+    def start_heartbeat(self) -> None:
+        """启动心跳定时任务"""
+        if self._heartbeat_task is None or self._heartbeat_task.done():
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+            logger.info("WS heartbeat started")
+
+    def stop_heartbeat(self) -> None:
+        """停止心跳定时任务"""
+        if self._heartbeat_task and not self._heartbeat_task.done():
+            self._heartbeat_task.cancel()
+            logger.info("WS heartbeat stopped")
+
+    async def _heartbeat_loop(self) -> None:
+        """定时广播 ping 并清理超时未回 pong 的连接"""
+        from config import app_config
+        interval = app_config.WS_HEARTBEAT_INTERVAL
+        max_missed = 2
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                if not self._active:
+                    continue
+                for ws in self._active:
+                    if self._missed.get(ws, 0) >= max_missed:
+                        continue
+                    self._missed[ws] = self._missed.get(ws, 0) + 1
+                ping_msg = json.dumps({"type": "ping"})
+                stale = []
+                for ws in list(self._active):
+                    if self._missed.get(ws, 0) > max_missed:
+                        stale.append(ws)
+                        continue
+                    try:
+                        await asyncio.wait_for(ws.send_text(ping_msg), timeout=5.0)
+                    except Exception:
+                        stale.append(ws)
+                for ws in stale:
+                    self.disconnect(ws)
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                if stale:
+                    logger.info(f"heartbeat removed {len(stale)} stale connections, remaining={len(self._active)}")
+        except asyncio.CancelledError:
+            pass
+
+    def record_pong(self, websocket: WebSocket) -> None:
+        """记录客户端 pong 回复，重置 missed 计数"""
+        if websocket in self._active:
+            self._missed[websocket] = 0
+
     @property
     def connection_count(self) -> int:
         return len(self._active)
@@ -55,22 +111,11 @@ class ConnectionManager:
             "data": {"phase": phase}
         })
 
-    async def broadcast_vote_result(self, topic_id: str, votes_summary: dict):
-        """广播投票结果事件"""
-        await self.broadcast({
-            "type": "vote_result",
-            "data": {
-                "topic_id": topic_id,
-                "votes_summary": votes_summary
-            }
-        })
-
-    async def broadcast_session_complete(self, final_verdicts: list, summary: str):
+    async def broadcast_session_complete(self, summary: str):
         """广播会话完成事件"""
         await self.broadcast({
             "type": "session_complete",
             "data": {
-                "final_verdicts": final_verdicts,
                 "summary": summary
             }
         })

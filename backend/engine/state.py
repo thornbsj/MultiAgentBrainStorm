@@ -18,7 +18,7 @@ class BrainStormState(TypedDict):
     # ── 回合控制 ─────────────────────────────────────────────────────────
     round: int                        # 当前回合数（从1开始）
     mode: str                         # "diverge" | "standard"
-    phase: str                        # "divergence" | "convergence" | "done" (verdict deprecated)
+    phase: str                        # "divergence" | "convergence" | "done"
     is_paused: bool                   # 是否暂停
 
     # ── Agent状态列表（序列化为dict列表）─────────────────────────────────
@@ -37,45 +37,36 @@ class BrainStormState(TypedDict):
     # ── 图谱新增变更（用于WebSocket通知前端高亮）─────────────────────────
     last_graph_changes: Dict[str, Any]   # {"new_nodes": [...], "new_edges": [...]}
 
-    # ── 三阶段流程控制 ─────────────────────────────────────────────────────
+    # ── 两阶段流程控制 ─────────────────────────────────────────────────────
     sorted_topics: list               # 排序后的论点队列
     current_macro_index: int           # 当前大回合索引（正在讨论第几个论点）
     current_micro_round: int           # 当前小回合数
 
-    # ── 主持人和裁决 ──────────────────────────────────────────────────────
-    host_decisions: list               # 主持人决策记录
-    verdict_votes: list                # 裁决投票记录
-    final_verdicts: list               # 最终决议
-
     # ── 发散轮追踪 ────────────────────────────────────────────────────────
     div_round: int                     # 当前发散轮轮次
+    div_strategy: str                  # 当前轮策略: "diverge" | "deep_cultivate"
     no_new_ideas_streak: int           # 连续无新观点的轮次计数
     kg_node_count: int                 # 知识图谱中非根节点数（用于 max_raw_ideas 终止条件）
 
-    # ── 发散轮核心方向摘要与历史 ─────────────────────────────────────────────
-    core_topics_summary: str                        # Host每轮提炼后生成的核心方向摘要文本
-    diverge_speech_history: List[List[Dict[str, Any]]]  # 按轮次存储的发言历史
+    # ── 发散轮历史 ─────────────────────────────────────────────────────
+    diverge_speech_history: List[List[Dict[str, Any]]]  # 按轮次存储的格式化输出历史
+    diverge_free_speech_history: List[List[Dict[str, Any]]]  # 按轮次存储的自由发言历史
+
+    # ── 当轮深挖内容（临时字段，深挖节点写入，格式化输出节点读取）──
+    _current_round_deep_dives: List[Dict[str, Any]]
 
     # ── 发散轮→标准轮过渡确认 ─────────────────────────────────────────────
     waiting_for_confirmation: bool     # 是否正在等待用户确认（发散轮→标准轮过渡时）
     confirmed_topics: list             # 用户确认/编辑后的论点列表
 
-    # ── 节点评估（替换旧convergence）────────────────────────────────────────
-    eval_node_queue: List[str]          # 待评估节点ID有序列表
-    eval_current_node_index: int        # 当前评估节点在queue中的索引
-    eval_current_round: int             # 当前节点讨论轮次
-    eval_speeches: List[Dict[str, Any]] # 当前节点讨论发言
-    eval_voted_agent_ids: List[str]     # 当前节点已投票的Agent ID
-
-    # ── 新标准轮评估流程字段 ─────────────────────────────────────────────────
-    eval_discussed_nodes: List[Dict[str, Any]]  # 已遍历节点池 {node_id, label, description}
-    eval_dedup_host_result: Dict[str, Any]      # 主持人去重判定结果
-    eval_dedup_votes: List[Dict[str, Any]]       # Agent去重投票记录
-    eval_dedup_voted_agent_ids: List[str]        # 已投去重票的Agent ID
-    eval_scores: List[Dict[str, Any]]            # 维度评分收集器
-    eval_agent_abstractions: List[Dict[str, Any]]  # Agent可复用性提炼结果
-    eval_threshold_result: Dict[str, Any]          # 阈值判定结果（pass + 各维度均分）
-    _dedup_skip: bool                              # 内部标记：跳过去重后续步骤
+    # ── 按簇批量评估（替换旧逐节点字段）──────────────────────────────
+    eval_cluster_queue: List[Dict[str, Any]]   # 簇队列 [{cluster_node_id, member_node_ids, abstract_label}]
+    eval_current_cluster_index: int            # 当前簇索引
+    eval_cluster_speeches: List[Dict[str, Any]]  # 当前簇讨论发言（含dimension标签）
+    eval_cluster_scores: List[Dict[str, Any]]   # 当前簇所有节点评分
+    eval_cluster_abstractions: List[Dict[str, Any]]  # 当前簇Agent复用性总结
+    eval_representative_nodes: List[Dict[str, Any]]  # 跨簇传递的代表性节点 {node_id, label, scores_summary}
+    eval_dimension_speech_history: Dict[str, List[Dict[str, Any]]]  # 按维度key索引的跨簇发言历史
 
 
 def make_initial_state(
@@ -105,27 +96,20 @@ def make_initial_state(
         sorted_topics=[],
         current_macro_index=0,
         current_micro_round=0,
-        host_decisions=[],
-        verdict_votes=[],
-        final_verdicts=[],
         div_round=0,
+        div_strategy="diverge",
         no_new_ideas_streak=0,
         kg_node_count=0,
-        core_topics_summary="",
         diverge_speech_history=[],
+        diverge_free_speech_history=[],
+        _current_round_deep_dives=[],
         waiting_for_confirmation=False,
         confirmed_topics=[],
-        eval_node_queue=[],
-        eval_current_node_index=0,
-        eval_current_round=0,
-        eval_speeches=[],
-        eval_voted_agent_ids=[],
-        eval_discussed_nodes=[],
-        eval_dedup_host_result={},
-        eval_dedup_votes=[],
-        eval_dedup_voted_agent_ids=[],
-        eval_scores=[],
-        eval_agent_abstractions=[],
-        eval_threshold_result={},
-        _dedup_skip=False,
+        eval_cluster_queue=[],
+        eval_current_cluster_index=0,
+        eval_cluster_speeches=[],
+        eval_cluster_scores=[],
+        eval_cluster_abstractions=[],
+        eval_representative_nodes=[],
+        eval_dimension_speech_history={},
     )

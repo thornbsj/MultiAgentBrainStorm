@@ -15,10 +15,15 @@ logger = logging.getLogger(__name__)
 class WSClient:
     """异步 WebSocket 客户端，负责与后端 /ws/brainstorm 通信"""
 
+    MAX_RECONNECT_ATTEMPTS = 10
+    RECONNECT_BASE_DELAY = 1.0
+    RECONNECT_MAX_DELAY = 30.0
+
     def __init__(self, url: str):
         self.url = url
         self._ws: Optional[WebSocketClientProtocol] = None
         self._listeners: List[Callable[[dict], Awaitable[None]]] = []
+        self._reconnect_listeners: List[Callable[[], Awaitable[None]]] = []
         self._connected = asyncio.Event()
         self._running = False
         self._receive_task: Optional[asyncio.Task] = None
@@ -48,6 +53,10 @@ class WSClient:
         """注册消息回调"""
         self._listeners.append(callback)
 
+    def on_reconnect(self, callback: Callable[[], Awaitable[None]]) -> None:
+        """注册重连成功后的回调（用于重新同步状态）"""
+        self._reconnect_listeners.append(callback)
+
     async def send(self, message: dict) -> None:
         """发送 JSON 消息"""
         if self._ws:
@@ -57,13 +66,46 @@ class WSClient:
     def is_connected(self) -> bool:
         return self._connected.is_set()
 
+    async def _reconnect(self) -> bool:
+        """尝试重连，使用指数退避。成功返回 True，超过最大重试次数返回 False。"""
+        delay = self.RECONNECT_BASE_DELAY
+        for attempt in range(1, self.MAX_RECONNECT_ATTEMPTS + 1):
+            if not self._running:
+                return False
+            logger.warning(f"WebSocket 断开，{delay:.0f}s 后尝试重连 ({attempt}/{self.MAX_RECONNECT_ATTEMPTS})...")
+            await asyncio.sleep(delay)
+            if not self._running:
+                return False
+            try:
+                self._ws = await websockets.connect(self.url)
+                self._connected.set()
+                logger.info("WebSocket 重连成功")
+                for cb in self._reconnect_listeners:
+                    try:
+                        await cb()
+                    except Exception as e:
+                        logger.error(f"重连回调异常: {e}")
+                return True
+            except Exception as e:
+                logger.warning(f"重连失败: {e}")
+                delay = min(delay * 2, self.RECONNECT_MAX_DELAY)
+        return False
+
     async def _receive_loop(self) -> None:
-        """持续接收 WS 消息并通知监听者"""
+        """持续接收 WS 消息并通知监听者，断开时自动重连"""
         try:
-            while self._running and self._ws:
+            while self._running:
+                if not self._ws:
+                    if not await self._reconnect():
+                        logger.error("WebSocket 重连失败，已达最大重试次数")
+                        break
+                    continue
                 try:
                     raw = await self._ws.recv()
                     data = json.loads(raw)
+                    if data.get("type") == "ping":
+                        await self._ws.send(json.dumps({"type": "pong"}))
+                        continue
                     for listener in self._listeners:
                         try:
                             await listener(data)
@@ -72,7 +114,10 @@ class WSClient:
                 except websockets.ConnectionClosed:
                     logger.warning("WebSocket 连接已关闭")
                     self._connected.clear()
-                    break
+                    self._ws = None
+                    if not await self._reconnect():
+                        logger.error("WebSocket 重连失败，已达最大重试次数")
+                        break
         except asyncio.CancelledError:
             pass
 
@@ -92,7 +137,8 @@ class RESTClient:
         try:
             resp = await self._client.get("/health")
             return resp.status_code == 200
-        except Exception:
+        except Exception as e:
+            logger.debug(f"健康检查失败: {e}")
             return False
 
     async def get_session(self) -> dict:
@@ -134,9 +180,21 @@ class RESTClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def update_agent(self, agent_id: str, data: dict) -> dict:
+        """更新 Agent 配置（如 eval_dimension_keys）"""
+        resp = await self._client.put(f"/api/agents/{agent_id}", json=data)
+        resp.raise_for_status()
+        return resp.json()
+
     async def get_graph(self) -> dict:
         """获取知识图谱"""
         resp = await self._client.get("/api/config/graph")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def score_graph(self) -> dict:
+        """计算知识图谱质量评分"""
+        resp = await self._client.post("/api/config/graph/score", timeout=60.0)
         resp.raise_for_status()
         return resp.json()
 
@@ -181,10 +239,15 @@ class RESTClient:
         self, topic: str = None, debug_mode: bool = False, graph_path: str = None,
         eval_traversal_order: str = "bottom_up",
         conv_guidance: str = "",
-        eval_dimensions: list = None
+        eval_dimensions: list = None,
+        enable_explicit_cache: bool = True
     ) -> dict:
         """直接进入标准轮，支持指定知识图谱文件路径、遍历顺序和指导语"""
-        body = {"debug_mode": debug_mode, "conv_guidance": conv_guidance}
+        body = {
+            "debug_mode": debug_mode,
+            "conv_guidance": conv_guidance,
+            "enable_explicit_cache": enable_explicit_cache,
+        }
         if topic:
             body["topic"] = topic
         if graph_path:
@@ -264,5 +327,82 @@ class RESTClient:
     async def reset_default_eval_dimensions(self) -> dict:
         """重置评分维度为硬编码默认值"""
         resp = await self._client.delete("/api/config/eval-dimensions")
+        resp.raise_for_status()
+        return resp.json()
+
+    # ──────────────────────────── Agent 智能生成 API ────────────────────────────
+
+    async def generate_candidates(
+        self,
+        topic: str,
+        description: str = "",
+        phase: str = "div",
+        count_min: int = 4,
+        count_max: int = 6,
+    ) -> dict:
+        """推荐角色候选列表"""
+        body = {
+            "topic": topic,
+            "description": description,
+            "phase": phase,
+            "count_min": count_min,
+            "count_max": count_max,
+        }
+        resp = await self._client.post(
+            "/api/agents/generate-candidates", json=body, timeout=60.0
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def generate_skills(
+        self,
+        agents: list,
+        topic: str,
+        description: str = "",
+        phase: str = "div",
+    ) -> dict:
+        """为确认的角色生成完整 Skill 文件"""
+        body = {
+            "agents": agents,
+            "topic": topic,
+            "description": description,
+            "phase": phase,
+        }
+        # Skill 生成涉及多次 LLM 调用（每个 Agent 单独调用），需要较长超时
+        resp = await self._client.post(
+            "/api/agents/generate-skills", json=body, timeout=300.0
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    # ──────────────────────────── 自动生成 API ────────────────────────────
+
+    async def generate_description(self, topic: str) -> dict:
+        """基于主题自动生成主题描述"""
+        resp = await self._client.post(
+            "/api/session/generate-description",
+            json={"topic": topic},
+            timeout=60.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def generate_warm_start(self, topic: str, topic_description: str = "") -> dict:
+        """基于主题和已有描述自动生成热启动思维锚点"""
+        resp = await self._client.post(
+            "/api/session/generate-warm-start",
+            json={"topic": topic, "topic_description": topic_description},
+            timeout=60.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def generate_eval_dimensions(self, topic: str, topic_description: str = "") -> dict:
+        """基于主题和已有描述自动生成评分维度"""
+        resp = await self._client.post(
+            "/api/config/eval-dimensions/generate",
+            json={"topic": topic, "topic_description": topic_description},
+            timeout=60.0,
+        )
         resp.raise_for_status()
         return resp.json()

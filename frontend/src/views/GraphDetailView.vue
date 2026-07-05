@@ -7,8 +7,8 @@
         <div class="header-actions">
           <button
             class="action-btn btn-export"
-            :disabled="sessionStore.status !== 'done'"
-            :title="sessionStore.status !== 'done' ? '仅会话结束后可导出' : '导出当前图谱为JSON文件'"
+            :disabled="!sessionDone"
+            :title="!sessionDone ? '仅会话结束后可导出' : '导出当前图谱为JSON文件'"
             @click="handleExportGraph"
           >💾 保存图谱</button>
           <label
@@ -23,6 +23,21 @@
               @change="handleFileSelected($event)"
             />
           </label>
+          <button
+            class="action-btn btn-threshold"
+            :disabled="!canEditThreshold"
+            :title="sessionBusy ? '会话运行中无法设置' : (!hasScoredNodes ? '图谱中没有已评分的节点' : '设置评分阈值')"
+            @click="openThresholdDialog"
+          >⚙️ 评分阈值</button>
+          <button
+            class="action-btn btn-score"
+            :disabled="!canScoreGraph"
+            :title="scoringBusy ? '会话运行中无法评分' : (!hasGraphNodes ? '知识图谱为空，无法评分' : (scoringLoading ? '评分计算中...' : '计算知识图谱质量评分'))"
+            @click="handleScoreGraph"
+          >
+            <span v-if="scoringLoading" class="spinner"></span>
+            {{ scoringLoading ? '计算中...' : '📊 图谱评分' }}
+          </button>
         </div>
         <div class="view-toggle">
           <button 
@@ -51,6 +66,8 @@
             :node="node"
             :children="node.children"
             :selected-node="selectedNode"
+            :threshold-config="thresholdConfig"
+            :eval-t-overall="evalTOverall"
             @select="handleNodeSelect"
           />
         </div>
@@ -62,320 +79,62 @@
       :node="selectedNode"
       @close="selectedNode = null"
     />
+
+    <!-- 阈值配置对话框 -->
+    <ThresholdConfigDialog
+      :visible="showThresholdDialog"
+      :threshold-config="thresholdConfig"
+      :eval-t-overall="evalTOverall"
+      @close="showThresholdDialog = false"
+      @save="handleThresholdSave"
+    />
+
+    <!-- 图谱评分结果对话框 -->
+    <GraphScoreDialog
+      :visible="showScoreDialog"
+      :score-result="scoreResult"
+      :session-phase="scoreSessionPhase"
+      :session-status="scoreSessionStatus"
+      @close="showScoreDialog = false"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, watch, onMounted, onUnmounted, computed, nextTick } from 'vue'
-import { useGraphStore } from '../stores/graph.js'
-import { useSessionStore } from '../stores/session.js'
-import { configApi } from '../api/index.js'
 import TreeNode from '../components/TreeNode.vue'
 import NodeDetailPanel from '../components/NodeDetailPanel.vue'
+import ThresholdConfigDialog from '../components/ThresholdConfigDialog.vue'
+import GraphScoreDialog from '../components/GraphScoreDialog.vue'
+import { useGraphFeatures } from '../composables/useGraphFeatures.js'
 
-const graphStore = useGraphStore()
-const sessionStore = useSessionStore()
-const containerRef = ref(null)
-const selectedNode = ref(null)
-const viewMode = ref('graph') // 'graph' | 'tree'
-const fileInputRef = ref(null)
-let graphInstance = null
-
-function getNodeColor(node) {
-  // 主持人创建的节点始终是蓝色
-  if (node.created_by === 'host') return '#4f9cf9'
-
-  // 主题节点（用户输入的根主题）始终是蓝色
-  if (node.type === 'topic') return '#4f9cf9'
-  
-  // 判断节点是否被评分
-  const hasEvalScores = node.eval_scores && Object.keys(node.eval_scores).length > 0
-  
-  if (!hasEvalScores) {
-    // 未被打分：黄色
-    return '#fadb14'
-  }
-  
-  // 已被打分
-  if (node.is_discarded) {
-    // 被舍弃：红色
-    return '#ff4d4f'
-  }
-  
-  // 通过审批：绿色
-  return '#52c41a'
-}
-
-const NODE_COLORS = {
-  topic: '#4f9cf9',
-  subtopic: '#52c41a',
-  conclusion: '#fa8c16'
-}
-
-function handleNodeSelect(node) {
-  selectedNode.value = node
-}
-
-async function initGraph() {
-  if (!containerRef.value) return
-  try {
-    const { Graph } = await import('@antv/g6')
-
-    graphInstance = new Graph({
-      container: containerRef.value,
-      autoFit: {
-        type: 'view',
-        padding: 60,
-      },
-      layout: {
-        type: 'radial',
-        center: [0, 0],
-        nodeSize: 30,
-        linkDistance: 120,
-        preventOverlap: true,
-        strictRadial: false,
-      },
-      node: {
-        type: 'circle',
-        style: {
-          size: (d) => {
-            const baseSize = 28
-            const type = d.data?.type
-            if (type === 'topic') return baseSize + 6
-            if (type === 'subtopic') return baseSize + 2
-            return baseSize
-          },
-          fill: (d) => {
-            const node = graphStore.nodes.find(n => n.id === d.id)
-            if (node) return getNodeColor(node)
-            return NODE_COLORS[d.data?.type] || '#4f9cf9'
-          },
-          stroke: '#e2e6ec',
-          lineWidth: 2,
-          labelText: (d) => {
-            const label = d.data?.label || ''
-            return label.length > 10 ? label.slice(0, 10) + '…' : label
-          },
-          labelFill: '#1a202c',
-          labelFontSize: 11,
-          labelPlacement: 'bottom',
-        },
-      },
-      edge: {
-        type: 'quadratic',
-        style: {
-          stroke: '#c9cdd6',
-          lineWidth: 1.5,
-          endArrow: true,
-        },
-      },
-      behaviors: ['drag-canvas', 'zoom-canvas', 'drag-element'],
-      background: '#f7f8fa',
-      transforms: ['process-parallel-edges'],
-    })
-
-    graphInstance.on('node:click', (e) => {
-      const nodeId = e.target?.id || e.itemId
-      const nodeData = graphStore.nodes.find(n => n.id === nodeId)
-      if (nodeData) {
-        selectedNode.value = nodeData
-      }
-    })
-
-    await graphInstance.render()
-  } catch (err) {
-    console.error('[GraphDetailView] Init failed:', err)
-  }
-}
-
-async function updateGraph(data) {
-  if (!graphInstance) return
-  try {
-    const g6Data = {
-      nodes: (data.nodes || []).map(n => ({
-        id: n.id,
-        data: {
-          label: n.label,
-          type: n.type,
-          description: n.description,
-          votes: n.votes,
-          eval_scores: n.eval_scores,
-          is_discarded: n.is_discarded,
-        }
-      })),
-      edges: (data.edges || []).map(e => ({
-        source: e.source,
-        target: e.target,
-        id: `${e.source}-${e.target}`,
-      }))
-    }
-    await graphInstance.setData(g6Data)
-    await graphInstance.render()
-
-    // 高亮新增节点
-    const newIds = graphStore.newNodeIds
-    if (newIds.length > 0) {
-      for (const id of newIds) {
-        try {
-          graphInstance.setElementState(id, 'selected', true)
-          setTimeout(() => {
-            graphInstance?.setElementState(id, 'selected', false)
-          }, 1500)
-        } catch (e) { /* 节点可能尚未渲染 */ }
-      }
-    }
-  } catch (err) {
-    console.error('[GraphDetailView] Update failed:', err)
-  }
-}
-
-// 监听图谱数据变化
-watch(
-  () => ({ nodes: graphStore.nodes, edges: graphStore.edges }),
-  (newVal) => updateGraph(newVal),
-  { deep: true }
-)
-
-// 监听视图模式切换，切换回图视图时重新渲染
-watch(viewMode, async (newMode) => {
-  if (newMode === 'graph' && graphInstance) {
-    await nextTick()
-    await new Promise(r => setTimeout(r, 300))
-    
-    try {
-      // 销毁旧实例并重新初始化
-      await graphInstance.destroy()
-      graphInstance = null
-      await initGraph()
-      
-      // 重新填充数据
-      if (graphStore.nodes.length > 0) {
-        await updateGraph({ nodes: graphStore.nodes, edges: graphStore.edges })
-      }
-    } catch (e) {
-      console.error('[GraphDetailView] Re-initialization failed:', e)
-    }
-  }
-})
-
-onMounted(async () => {
-  // 如果有活跃的 session，加载已有图谱
-  if (sessionStore.sessionId) {
-    await graphStore.loadGraph()
-  }
-  await initGraph()
-  // 初始化后填充已有数据
-  if (graphStore.nodes.length > 0) {
-    await updateGraph({ nodes: graphStore.nodes, edges: graphStore.edges })
-  }
-})
-
-onUnmounted(() => {
-  graphInstance?.destroy()
-  graphInstance = null
-})
-
-// 监听 session 变化,切换时重新加载图谱
-watch(
-  () => sessionStore.sessionId,
-  async (newId) => {
-    if (newId) {
-      await graphStore.loadGraph()
-    } else {
-      graphStore.reset()
-    }
-  }
-)
-
-// 将图谱数据转换为树形结构
-const treeNodes = computed(() => {
-  const nodes = graphStore.nodes
-  const edges = graphStore.edges
-  const newNodeIds = graphStore.newNodeIds
-  
-  if (nodes.length === 0) return []
-  
-  // 构建节点映射
-  const nodeMap = {}
-  nodes.forEach(n => {
-    nodeMap[n.id] = { 
-      ...n, 
-      children: [],
-      isNew: newNodeIds.includes(n.id)
-    }
-  })
-  
-  // 构建父子关系
-  const childIds = new Set()
-  edges.forEach(e => {
-    if (nodeMap[e.source] && nodeMap[e.target]) {
-      nodeMap[e.source].children.push(nodeMap[e.target])
-      childIds.add(e.target)
-    }
-  })
-  
-  // 找出根节点(没有父节点的节点)
-  const rootNodes = nodes
-    .filter(n => !childIds.has(n.id))
-    .map(n => nodeMap[n.id])
-  
-  return rootNodes
-})
-
-// ──── 保存/加载图谱 ────
-
-async function handleExportGraph() {
-  try {
-    const res = await configApi.getGraph()
-    const data = res.data
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-    a.href = url
-    a.download = `knowledge_graph_${ts}.json`
-    document.body.appendChild(a)
-    a.click()
-    URL.revokeObjectURL(url)
-    a.remove()
-  } catch (e) {
-    console.error('Export graph failed:', e)
-    alert('导出图谱失败: ' + (e.message || e))
-  }
-}
-
-function handleFileSelected(event) {
-  const file = event.target.files?.[0]
-  if (!file) return
-  // 重置 input 以便重复选择同一文件
-  event.target.value = ''
-
-  const confirmed = window.confirm(
-    '知识图谱加载后会直接覆盖当前会话的所有数据。' +
-    '加载完成后，当前会话将被终止，无法继续进行发散轮或标准轮操作，' +
-    '您需要重新输入主题来开启新的头脑风暴会话。\n\n是否确认加载？'
-  )
-  if (!confirmed) return
-
-  doImportGraph(file)
-}
-
-async function doImportGraph(file) {
-  try {
-    const result = await configApi.importGraph(file)
-    alert(result.message || '知识图谱加载成功')
-    // 重置前端会话状态
-    sessionStore.reset()
-    // 重新加载图谱数据并刷新视图
-    await graphStore.loadGraph()
-    if (graphInstance) {
-      await updateGraph({ nodes: graphStore.nodes, edges: graphStore.edges })
-    }
-  } catch (e) {
-    console.error('Import graph failed:', e)
-    alert('加载图谱失败: ' + (e.message || e))
-  }
-}
+const {
+  containerRef,
+  selectedNode,
+  viewMode,
+  fileInputRef,
+  showScoreDialog,
+  scoreResult,
+  scoringLoading,
+  scoreSessionPhase,
+  scoreSessionStatus,
+  showThresholdDialog,
+  thresholdConfig,
+  evalTOverall,
+  hasGraphNodes,
+  hasScoredNodes,
+  sessionBusy,
+  scoringBusy,
+  canScoreGraph,
+  canEditThreshold,
+  sessionDone,
+  treeNodes,
+  handleNodeSelect,
+  handleExportGraph,
+  handleFileSelected,
+  openThresholdDialog,
+  handleThresholdSave,
+  handleScoreGraph,
+} = useGraphFeatures()
 </script>
 
 <style scoped>
@@ -462,6 +221,49 @@ async function doImportGraph(file) {
   height: 100%;
   opacity: 0;
   cursor: pointer;
+}
+
+.btn-threshold {
+  background: linear-gradient(135deg, #fbbf24, #f59e0b);
+  color: #ffffff;
+  border-color: #fcd34d;
+}
+.btn-threshold:hover:not(:disabled) {
+  background: linear-gradient(135deg, #fcd34d, #fbbf24);
+}
+.btn-threshold:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn-score {
+  background: linear-gradient(135deg, #34d399, #10b981);
+  color: #ffffff;
+  border-color: #6ee7b7;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.btn-score:hover:not(:disabled) {
+  background: linear-gradient(135deg, #6ee7b7, #34d399);
+}
+.btn-score:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
 }
 
 .view-toggle {

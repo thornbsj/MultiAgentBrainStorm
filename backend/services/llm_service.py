@@ -13,6 +13,7 @@ from config import prompt_config
 from models.agent import LLMParams
 
 logger = logging.getLogger(__name__)
+llm_file_logger = logging.getLogger("llm_calls")  # 专用文件日志，写入 llm_calls.log
 
 
 class BaseLLMService(ABC):
@@ -83,6 +84,7 @@ class DashScopeLLMService(BaseLLMService):
         timeout: int = 60,
         log_path: Optional[str] = None,
         ws_hub: Optional[Any] = None,
+        enable_explicit_cache: bool = False,
     ) -> None:
         self._model = model
         self._timeout = timeout
@@ -90,6 +92,159 @@ class DashScopeLLMService(BaseLLMService):
         # 将 api_key 存储为实例变量，而不是直接赋值给全局 dashscope.api_key
         self._api_key = api_key
         self._ws_hub = ws_hub
+        self._enable_explicit_cache = enable_explicit_cache
+
+    @staticmethod
+    def _normalize_token_usage(token_usage) -> dict | None:
+        """将 token_usage 统一为 dict 格式。"""
+        if token_usage is None:
+            return None
+        if isinstance(token_usage, dict):
+            return token_usage
+        if hasattr(token_usage, "__dict__"):
+            return {k: v for k, v in token_usage.__dict__.items() if not k.startswith("_")}
+        return None
+
+    @staticmethod
+    def _inject_cache_control(messages: list) -> list:
+        """在 messages 中注入 cache_control 标记以启用 DashScope 显式缓存。
+
+        策略：在最后一条 system 消息的 content 末尾添加 ephemeral 缓存标记。
+        DashScope 要求 content 为数组格式：[{"type": "text", "text": "...", "cache_control": {...}}]
+        """
+        result = [dict(msg) for msg in messages]
+        last_sys_idx = -1
+        for i in range(len(result) - 1, -1, -1):
+            if result[i].get("role") == "system":
+                last_sys_idx = i
+                break
+
+        if last_sys_idx < 0:
+            return result
+
+        msg = result[last_sys_idx]
+        content = msg.get("content", "")
+
+        if isinstance(content, list):
+            msg["content"] = [dict(block) for block in content]
+            if msg["content"]:
+                last_block = msg["content"][-1]
+                last_block["cache_control"] = {"type": "ephemeral"}
+            else:
+                msg["content"] = [{"type": "text", "text": "", "cache_control": {"type": "ephemeral"}}]
+        else:
+            msg["content"] = [{
+                "type": "text",
+                "text": str(content),
+                "cache_control": {"type": "ephemeral"},
+            }]
+
+        return result
+
+    @staticmethod
+    def _parse_tool_calls_from_response(raw_tool_calls) -> list | None:
+        """从原始 tool_calls 解析为标准列表格式。"""
+        if not raw_tool_calls:
+            return None
+        tool_calls = []
+        for tc in raw_tool_calls:
+            tool_calls.append({
+                "id": getattr(tc, "id", ""),
+                "type": getattr(tc, "type", "function"),
+                "function": {
+                    "name": tc["function"].get("name", ""),
+                    "arguments": tc["function"].get("arguments", ""),
+                },
+            })
+        return tool_calls
+
+    def _build_call_record(
+        self, caller: str, params: LLMParams, messages: list,
+        response_text: str, tool_calls, status_code, request_id,
+        token_usage, elapsed_ms: int, error_msg: str | None,
+        cache_info: dict | None = None,
+    ) -> dict:
+        """构建 LLM 调用日志记录。"""
+        messages_summary = []
+        for msg in messages:
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(
+                    block.get("text", "") if isinstance(block, dict) else str(block)
+                    for block in content
+                )
+            messages_summary.append({"role": msg.get("role", ""), "content": content})
+        return {
+            "timestamp": datetime.now().isoformat(),
+            "caller": caller,
+            "model": self._model,
+            "params": {
+                "temperature": params.temperature,
+                "top_p": params.top_p,
+                "presence_penalty": params.presence_penalty,
+                "frequency_penalty": params.frequency_penalty,
+            },
+            "messages_summary": messages_summary,
+            "messages_count": len(messages),
+            "response": response_text,
+            "response_length": len(response_text),
+            "tool_calls_count": len(tool_calls) if tool_calls else 0,
+            "status_code": status_code,
+            "request_id": request_id,
+            "token_usage": token_usage,
+            "cache_info": cache_info or {"cached_tokens": 0, "cache_creation_input_tokens": 0},
+            "elapsed_ms": elapsed_ms,
+            "error": error_msg,
+        }
+
+    async def _finalize_call(self, record: dict, caller: str, error_msg: str | None) -> None:
+        """完成调用后的日志记录、WebSocket 广播和 logger 输出。"""
+        if self._logger:
+            try:
+                await self._logger.log(record)
+            except (OSError, IOError) as log_err:
+                logger.warning(f"Failed to write LLM log: {log_err}")
+
+        if self._ws_hub is not None:
+            try:
+                await self._ws_hub.broadcast({"type": "llm_call", "data": record})
+            except (RuntimeError, ConnectionError, OSError) as ws_err:
+                logger.warning(f"Failed to broadcast LLM call: {ws_err}")
+
+        elapsed_ms = record["elapsed_ms"]
+        # ── 写入 LLM 调用专用文件日志 ──
+        if error_msg:
+            llm_file_logger.error(
+                f"[{caller}] model={self._model} elapsed={elapsed_ms}ms "
+                f"status={record.get('status_code')} error={error_msg}"
+            )
+        else:
+            cached = record.get("cache_info", {}).get("cached_tokens", 0)
+            cache_str = f" cache_hit={cached}" if cached else ""
+            llm_file_logger.info(
+                f"[{caller}] model={self._model} elapsed={elapsed_ms}ms "
+                f"tokens={record['token_usage']}{cache_str} "
+                f"response_len={record['response_length']} "
+                f"tool_calls={record['tool_calls_count']} "
+                f"status={record.get('status_code')}"
+            )
+        # ── 控制台日志 ──
+        if error_msg:
+            logger.error(
+                f"LLM call FAILED [{caller}] model={self._model} "
+                f"elapsed={elapsed_ms}ms error={error_msg}"
+            )
+        else:
+            cache_str = ""
+            cached = record.get("cache_info", {}).get("cached_tokens", 0)
+            if cached:
+                cache_str = f" cache_hit={cached}"
+            logger.info(
+                f"LLM call OK [{caller}] model={self._model} "
+                f"elapsed={elapsed_ms}ms tokens={record['token_usage']}"
+                f"{cache_str} "
+                f"response_len={record['response_length']} tool_calls={record['tool_calls_count']}"
+            )
 
     async def _call_api(
         self,
@@ -102,7 +257,6 @@ class DashScopeLLMService(BaseLLMService):
         调用 DashScope API，返回 (content, tool_calls)。
         每次调用都会记录日志。
         """
-        
         start_time = time.time()
         error_msg = None
         response_text = ""
@@ -110,6 +264,10 @@ class DashScopeLLMService(BaseLLMService):
         status_code = None
         request_id = None
         token_usage = None
+        cache_info = {"cached_tokens": 0, "cache_creation_input_tokens": 0}
+
+        if self._enable_explicit_cache:
+            messages = self._inject_cache_control(messages)
 
         try:
             call_kwargs = {
@@ -128,99 +286,37 @@ class DashScopeLLMService(BaseLLMService):
 
             status_code = response.status_code
             request_id = getattr(response, "request_id", None)
-            token_usage = getattr(response, "usage", None)
-            if token_usage is not None and not isinstance(token_usage, dict):
-                if hasattr(token_usage, "__dict__"):
-                    token_usage = {
-                        k: v for k, v in token_usage.__dict__.items()
-                        if not k.startswith("_")
-                    }
-                else:
-                    token_usage = None
+            token_usage = self._normalize_token_usage(getattr(response, "usage", None))
+
+            if token_usage and isinstance(token_usage, dict):
+                details = token_usage.get("prompt_tokens_details")
+                if isinstance(details, dict):
+                    cache_info["cached_tokens"] = details.get("cached_tokens", 0)
+                    cache_info["cache_creation_input_tokens"] = details.get("cache_creation_input_tokens", 0)
 
             if response.status_code != 200:
                 error_msg = f"DashScope API error {response.status_code}: {response.message}"
                 raise RuntimeError(error_msg)
 
             msg_obj = response.output.choices[0].message
-            response_text = msg_obj.get("content","")
-            raw_tool_calls = msg_obj.get("tool_calls", None)
-            if raw_tool_calls:
-                tool_calls = []
-                for tc in raw_tool_calls:
-                    tool_calls.append({
-                        "id": getattr(tc, "id", ""),
-                        "type": getattr(tc, "type", "function"),
-                        "function": {
-                            "name": tc["function"].get("name", ""),
-                            "arguments": tc["function"].get("arguments", ""),
-                        },
-                    })
+            response_text = msg_obj.get("content", "")
+            tool_calls = self._parse_tool_calls_from_response(msg_obj.get("tool_calls", None))
 
             return response_text, tool_calls
 
-        except Exception as e:
+        except (RuntimeError, KeyError, AttributeError, ValueError, OSError) as e:
             if error_msg is None:
                 error_msg = str(e)
             raise
 
         finally:
             elapsed_ms = round((time.time() - start_time) * 1000)
-
-            messages_summary = []
-            for msg in messages:
-                role = msg.get("role", "")
-                content = msg.get("content", "")
-                # 保存全部信息，不再截断
-                messages_summary.append({"role": role, "content": content})
-
-            tool_calls_count = len(tool_calls) if tool_calls else 0
-            record = {
-                "timestamp": datetime.now().isoformat(),
-                "caller": caller,
-                "model": self._model,
-                "params": {
-                    "temperature": params.temperature,
-                    "top_p": params.top_p,
-                    "presence_penalty": params.presence_penalty,
-                    "frequency_penalty": params.frequency_penalty,
-                },
-                "messages_summary": messages_summary,
-                "messages_count": len(messages),
-                "response": response_text,
-                "response_length": len(response_text),
-                "tool_calls_count": tool_calls_count,
-                "status_code": status_code,
-                "request_id": request_id,
-                "token_usage": token_usage,
-                "elapsed_ms": elapsed_ms,
-                "error": error_msg,
-            }
-
-            if self._logger:
-                try:
-                    await self._logger.log(record)
-                except Exception as log_err:
-                    logger.warning(f"Failed to write LLM log: {log_err}")
-
-            # 通过 WebSocket 广播 LLM 调用记录，供前端调试页实时展示
-            if self._ws_hub is not None:
-                try:
-                    await self._ws_hub.broadcast({"type": "llm_call", "data": record})
-                except Exception as ws_err:
-                    logger.warning(f"Failed to broadcast LLM call: {ws_err}")
-
-            if error_msg:
-                logger.error(
-                    f"LLM call FAILED [{caller}] model={self._model} "
-                    f"elapsed={elapsed_ms}ms error={error_msg}"
-                )
-            else:
-                logger.info(
-                    f"LLM call OK [{caller}] model={self._model} "
-                    f"elapsed={elapsed_ms}ms tokens={token_usage} "
-                    f"response_len={len(response_text)} tool_calls={tool_calls_count}"
-                )
+            record = self._build_call_record(
+                caller, params, messages, response_text, tool_calls,
+                status_code, request_id, token_usage, elapsed_ms, error_msg,
+                cache_info,
+            )
+            await self._finalize_call(record, caller, error_msg)
 
     async def chat(
         self,
@@ -255,38 +351,6 @@ class DashScopeLLMService(BaseLLMService):
         return await runner.run(
             messages, params, tools, tool_executor, caller, system_prompt_after_tools
         )
-
-    async def _execute_tool_with_retry(
-        self,
-        tool_call: dict,
-        tool_executor: Callable[[str, dict], str],
-        caller: str,
-        max_retries: int,
-    ) -> dict:
-        """执行单个 tool call，带重试，返回 tool 消息字典。"""
-        tool_name = tool_call["function"]["name"]
-        call_id = tool_call["id"]
-        args_str = tool_call["function"]["arguments"]
-        last_error = ""
-
-        for attempt in range(1, max_retries + 1):
-            try:
-                args = json.loads(args_str) if isinstance(args_str, str) else args_str
-                result = tool_executor(tool_name, args)
-                return {"role": "tool", "content": result, "tool_call_id": call_id, "name": tool_name}
-            except Exception as e:
-                last_error = str(e)
-                logger.warning(
-                    f"Tool call FAILED [{caller}] tool={tool_name} attempt={attempt}/{max_retries} error={last_error}"
-                )
-                if attempt < max_retries:
-                    await asyncio.sleep(0.5 * attempt)
-
-        # 所有重试失败，返回错误信息作为 tool 结果，让 LLM 继续对话
-        error_result = prompt_config.TOOL_ERROR_FAILED.format(
-            tool_name=tool_name, max_retries=max_retries, last_error=last_error
-        )
-        return {"role": "tool", "content": error_result, "tool_call_id": call_id, "name": tool_name}
 
 
 class MockLLMService(BaseLLMService):

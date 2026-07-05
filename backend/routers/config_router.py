@@ -1,12 +1,45 @@
 """应用数据查询路由（知识图谱、日志）"""
 import json
+import logging
 import os
 
 from fastapi import APIRouter, HTTPException, UploadFile
+from pydantic import BaseModel
 
 from config import app_config
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/config", tags=["config"])
+
+
+def _backfill_dimension_min_max(graph_data: dict) -> int:
+    """为缺少 dimension_min_max 的已评估节点补算极差（从 per_agent 数据计算）。
+    返回补算的节点数量。
+    """
+    count = 0
+    for node in graph_data.get("nodes", []):
+        es = node.get("eval_scores")
+        if not es:
+            continue
+        if "dimension_min_max" in es and es["dimension_min_max"]:
+            continue
+        per_agent = es.get("per_agent")
+        if not per_agent:
+            continue
+        dim_scores: dict = {}
+        for _aid, agent_data in per_agent.items():
+            for dim_key, score_info in agent_data.items():
+                score = score_info.get("score") if isinstance(score_info, dict) else None
+                if score is not None:
+                    dim_scores.setdefault(dim_key, []).append(score)
+        if dim_scores:
+            mm = {}
+            for dim_key, scores in dim_scores.items():
+                mm[dim_key] = {"min": min(scores), "max": max(scores)}
+            es["dimension_min_max"] = mm
+            count += 1
+    return count
 
 
 @router.get("/graph")
@@ -22,7 +55,12 @@ async def get_knowledge_graph():
     if graph is None:
         from models.graph_models import KnowledgeGraph
         return KnowledgeGraph().model_dump()
-    return graph.model_dump()
+    data = graph.model_dump()
+    backfilled = _backfill_dimension_min_max(data)
+    if backfilled > 0:
+        await persist._write_json(app_config.KNOWLEDGE_GRAPH_PATH, data)
+        logger.info(f"[_backfill] 补算 dimension_min_max: {backfilled} 个节点")
+    return data
 
 
 @router.get("/graph/{session_id}")
@@ -69,10 +107,19 @@ async def import_knowledge_graph(file: UploadFile):
     try:
         content = await file.read()
         graph_data = json.loads(content)
-        KnowledgeGraph(**graph_data)  # 验证结构合法性
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="JSON 格式无效")
-    except Exception as e:
+
+    if not isinstance(graph_data, dict):
+        raise HTTPException(status_code=400, detail="知识图谱必须是一个 JSON 对象")
+    if "nodes" not in graph_data or not isinstance(graph_data["nodes"], list):
+        raise HTTPException(status_code=400, detail="知识图谱必须包含 'nodes' 数组")
+    if "edges" in graph_data and not isinstance(graph_data["edges"], list):
+        raise HTTPException(status_code=400, detail="'edges' 必须是数组")
+
+    try:
+        KnowledgeGraph(**graph_data)  # 验证结构合法性
+    except (ValueError, TypeError) as e:
         raise HTTPException(status_code=400, detail=f"知识图谱格式无效: {e}")
 
     # 持久化图谱
@@ -81,6 +128,7 @@ async def import_knowledge_graph(file: UploadFile):
         agents_state_path=app_config.AGENTS_STATE_PATH,
         session_meta_path=app_config.SESSION_META_PATH,
     )
+    _backfill_dimension_min_max(graph_data)
     await persist._write_json(app_config.KNOWLEDGE_GRAPH_PATH, graph_data)
 
     # 终止当前会话
@@ -95,7 +143,6 @@ async def import_knowledge_graph(file: UploadFile):
     _session_state["current_macro_index"] = 0
     _session_state["current_micro_round"] = 0
     _session_state["sorted_topics"] = []
-    _session_state["final_verdicts"] = []
     _pause_event.set()
 
     node_count = len(graph_data.get("nodes", []))
@@ -130,16 +177,36 @@ async def get_llm_logs(limit: int = 50, caller: str = ""):
     return records
 
 
-@router.get("/verdicts")
-async def get_verdicts():
-    """获取最终决议结果"""
+# ──── 知识图谱评分 ────
+
+@router.post("/graph/score")
+async def score_knowledge_graph():
+    """计算知识图谱质量评分（发散轮语义指标 + 标准轮评估指标）"""
+    from services.persist_service import PersistService
+    from services.graph_scoring_service import GraphScoringService
     from routers.session import _session_state
-    final_verdicts = _session_state.get("final_verdicts", [])
-    return {
-        "session_id": _session_state.get("session_id"),
-        "phase": _session_state.get("phase", "divergence"),
-        "final_verdicts": final_verdicts,
-    }
+
+    persist = PersistService(
+        graph_path=app_config.KNOWLEDGE_GRAPH_PATH,
+        agents_state_path=app_config.AGENTS_STATE_PATH,
+        session_meta_path=app_config.SESSION_META_PATH,
+    )
+    graph = await persist.load_graph()
+
+    session_config = _session_state.get("config", {}) or {}
+    baseline_mode = session_config.get("baseline_mode", False)
+
+    # 即使图谱为空也返回部分结果（发散轮指标可能可计算）
+    scorer = GraphScoringService(embedding_model=app_config.DASHSCOPE_EMBEDDING_MODEL)
+    if graph is None or not graph.nodes:
+        result = await scorer.score([], baseline_mode=baseline_mode)
+    else:
+        result = await scorer.score(graph.nodes, baseline_mode=baseline_mode)
+
+    # 附带会话阶段信息，供前端判断是否显示"未完成"警告
+    result["session_phase"] = _session_state.get("phase", "idle")
+    result["session_status"] = _session_state.get("status", "idle")
+    return result
 
 
 # ──── 评分维度配置管理 ────
@@ -166,7 +233,7 @@ async def save_eval_dimensions(payload: dict):
 
     try:
         dimensions = [EvalDimension(**d) if isinstance(d, dict) else d for d in raw_dims]
-    except Exception as e:
+    except (ValueError, TypeError) as e:
         raise HTTPException(status_code=400, detail=f"维度格式无效: {e}")
 
     save_default_dimensions(dimensions)
@@ -189,6 +256,36 @@ async def reset_eval_dimensions():
     }
 
 
+class GenerateDimensionsRequest(BaseModel):
+    topic: str
+    topic_description: str = ""
+
+
+@router.post("/eval-dimensions/generate")
+async def generate_eval_dimensions(req: GenerateDimensionsRequest):
+    """基于主题和已有描述自动生成评分维度"""
+    from config import app_config
+    from services.llm_service import DashScopeLLMService
+    from services.agent_generator_service import AgentGeneratorService
+
+    llm = DashScopeLLMService(
+        api_key=app_config.DASHSCOPE_API_KEY,
+        model=app_config.DASHSCOPE_MODEL,
+        timeout=app_config.LLM_TIMEOUT,
+        log_path=app_config.LLM_LOG_PATH,
+    )
+    service = AgentGeneratorService(llm)
+    try:
+        dimensions = await service.generate_eval_dimensions(
+            req.topic, req.topic_description
+        )
+        return {
+            "dimensions": [d.model_dump() for d in dimensions],
+        }
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 def _read_jsonl(path: str, limit: int) -> list:
     if not os.path.exists(path):
         return []
@@ -199,6 +296,7 @@ def _read_jsonl(path: str, limit: int) -> list:
                 line = line.strip()
                 if line:
                     lines.append(json.loads(line))
-    except Exception:
+    except (OSError, IOError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        logger.warning(f"读取 JSONL 文件失败 {path}: {e}")
         return []
     return lines[-limit:]

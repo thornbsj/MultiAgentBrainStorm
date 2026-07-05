@@ -4,6 +4,9 @@ import { useAgentsStore } from '../stores/agents.js'
 import { useGraphStore } from '../stores/graph.js'
 import { useDebugStore } from '../stores/debug.js'
 import { sessionApi } from '../api/index.js'
+import { createLogger } from '../utils/logger'
+
+const logger = createLogger('WS')
 
 const WS_PROTOCOL = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
 const WS_URL = `${WS_PROTOCOL}//${window.location.host}/ws/brainstorm`
@@ -23,7 +26,7 @@ export function useWebSocket() {
   async function syncAfterConnect() {
     const result = await sessionStore.syncSessionState(sessionApi)
     if (result.synced) {
-      console.log('[WS] 会话状态已同步:', result.state.phase, result.state.status)
+      logger.debug('会话状态已同步:', result.state.phase, result.state.status)
     }
   }
 
@@ -35,14 +38,14 @@ export function useWebSocket() {
 
     wsInstance.onopen = async () => {
       status.value = 'connected'
-      console.log('[WS] Connected')
+      logger.debug('Connected')
       // 初始连接后同步会话状态
       await syncAfterConnect()
     }
 
     wsInstance.onclose = () => {
       status.value = 'disconnected'
-      console.log('[WS] Disconnected, retrying in 3s...')
+      logger.debug('Disconnected, retrying in 3s...')
       setTimeout(() => {
         connect()
         // 注意：不在此处调用 syncAfterConnect，因为 connect() 只是创建 WS 对象，
@@ -51,7 +54,7 @@ export function useWebSocket() {
     }
 
     wsInstance.onerror = (e) => {
-      console.error('[WS] Error', e)
+      logger.error('Error', e)
       status.value = 'disconnected'
     }
 
@@ -60,7 +63,7 @@ export function useWebSocket() {
         const msg = JSON.parse(event.data)
         handleMessage(msg)
       } catch (e) {
-        console.error('[WS] Parse error', e)
+        logger.error('Parse error', e)
       }
     }
   }
@@ -68,7 +71,11 @@ export function useWebSocket() {
   function handleMessage(msg) {
     switch (msg.type) {
       case 'connected':
-        console.log('[WS] Server:', msg.data.message)
+        logger.debug('Server:', msg.data.message)
+        break
+
+      case 'ping':
+        send({ type: 'pong' })
         break
 
       case 'agent_action':
@@ -82,12 +89,25 @@ export function useWebSocket() {
       case 'round_start':
         sessionStore.setRound(msg.data.round)
         sessionStore.setMode(msg.data.mode)
-        sessionStore.addBubble({
-          type: 'system',
-          content: `第 ${msg.data.round} 轮开始（${msg.data.mode === 'divergence' ? '发散轮' : '标准轮'}）`,
-          round: msg.data.round,
-          timestamp: new Date().toISOString()
-        })
+        {
+          let roundLabel = `第 ${msg.data.round} 轮开始（${msg.data.mode === 'divergence' ? '发散轮' : '标准轮'}）`
+          if (msg.data.strategy) {
+            const strategyNames = {
+              diverge: '发散',
+              deep_cultivate: '垂直深耕'
+            }
+            roundLabel += ` · 策略: ${strategyNames[msg.data.strategy] || msg.data.strategy}`
+          }
+          if (msg.data.acd && msg.data.acd > 0) {
+            roundLabel += ` · ACD: ${msg.data.acd}`
+          }
+          sessionStore.addBubble({
+            type: 'system',
+            content: roundLabel,
+            round: msg.data.round,
+            timestamp: new Date().toISOString()
+          })
+        }
         break
 
       case 'round_end':
@@ -104,6 +124,7 @@ export function useWebSocket() {
 
       case 'session_done':
         sessionStore.setStatus('done')
+        agentsStore.restoreFromConfig()
         sessionStore.addBubble({
           type: 'system',
           content: `🎉 头脑风暴完成！共 ${msg.data.total_rounds} 轮`,
@@ -113,7 +134,7 @@ export function useWebSocket() {
         break
 
       case 'error':
-        console.error('[WS] Backend error:', msg.data.message)
+        logger.error('Backend error:', msg.data.message)
         debugStore.setWaiting(false, '', '')
         sessionStore.addBubble({
           type: 'error',
@@ -123,16 +144,17 @@ export function useWebSocket() {
         break
 
       case 'phase_change':
-        sessionStore.setPhase(msg.data.phase)
+        sessionStore.setPhase(msg.data.to ?? msg.data.phase)
         {
           const phaseLabels = {
             divergence: '发散轮',
             convergence: '标准轮',
             done: '完成'
           }
+          const phase = msg.data.to ?? msg.data.phase
           sessionStore.addBubble({
             type: 'system',
-            content: `进入${phaseLabels[msg.data.phase] || msg.data.phase}阶段`,
+            content: `进入${phaseLabels[phase] || phase}阶段`,
             timestamp: new Date().toISOString()
           })
         }
@@ -151,27 +173,6 @@ export function useWebSocket() {
 
       case 'micro_round_start':
         sessionStore.setMicroRound(msg.data.micro_round)
-        break
-
-      case 'host_decision':
-        sessionStore.addHostDecision(msg.data)
-        sessionStore.addBubble({
-          type: 'host_decision',
-          content: msg.data.reason,
-          action: msg.data.action,
-          continue_agents: msg.data.continue_agents,
-          timestamp: new Date().toISOString()
-        })
-        break
-
-      case 'vote_result':
-        sessionStore.addBubble({
-          type: 'vote_result',
-          content: `论点投票完成`,
-          topic_id: msg.data.topic_id,
-          votes_summary: msg.data.votes_summary,
-          timestamp: new Date().toISOString()
-        })
         break
 
       case 'node_created':
@@ -268,9 +269,11 @@ export function useWebSocket() {
 
       case 'session_complete':
         debugStore.setWaiting(false, '', '')
-        sessionStore.setVerdicts(msg.data.final_verdicts || [])
         sessionStore.setPhase('done')
         sessionStore.setStatus('done')
+        agentsStore.restoreFromConfig()
+        // 重新加载图谱，确保标准轮评估后的评分数据已同步到前端
+        graphStore.loadGraph()
         sessionStore.addBubble({
           type: 'system',
           content: `头脑风暴完成！${msg.data.summary || ''}`,
@@ -308,12 +311,38 @@ export function useWebSocket() {
       case 'debug_step_resume':
         debugStore.setWaiting(false, '', '')
         break
+
+      case 'skills_ready':
+        // 会话启动后，将 Agent 列表切换为实际参与者
+        agentsStore.setSessionAgents(
+          msg.data?.agents_div || [],
+          msg.data?.agents_conv || []
+        )
+        // 后端 kg.initialize() 已完成，重新加载图谱（覆盖可能的旧数据）
+        graphStore.loadGraph()
+        sessionStore.addBubble({
+          type: 'system',
+          content: msg.data?.message || '头脑风暴即将开始',
+          timestamp: new Date().toISOString()
+        })
+        break
+
+      case 'agents_reloaded':
+        // 后端智能生成 Agent 完成后广播此事件，自动刷新前端列表
+        logger.debug('Agents reloaded, refreshing list...')
+        agentsStore.reloadAgents()
+        sessionStore.addBubble({
+          type: 'system',
+          content: `Agent 列表已刷新（${msg.data?.phase === 'div' ? '发散轮' : '标准轮'}，共 ${msg.data?.agent_ids?.length || 0} 个）`,
+          timestamp: new Date().toISOString()
+        })
+        break
     }
   }
 
   function handleAgentAction(data) {
-    console.log('[WS] Agent action received:', data)  // 添加这行
-    console.log('[WS] thinking field:', data.thinking)  // 添加这行
+    logger.debug('Agent action received:', data)
+    logger.debug('thinking field:', data.thinking)
     // 更新Agent状态
     const statusMap = { speak: 'speaking', think: 'thinking', vote: 'voting' }
     agentsStore.updateAgentStatus(data.agent_id, statusMap[data.action] || 'idle')

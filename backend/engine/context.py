@@ -1,21 +1,11 @@
 import json
-from typing import Any, Callable, Dict, List
+import logging
+from typing import Callable, Dict, List
 
-from config import prompt_config
+from config import AppConfig, prompt_config
 from loaders.config_loader import load_skill_file
-from models.agent import AgentState
-from models.session import EvalDimension
 
-
-def build_dimension_descriptions(dimensions: list[EvalDimension], for_scoring: bool = True) -> str:
-    """根据维度列表生成 prompt 中的维度说明文本"""
-    lines = []
-    for i, d in enumerate(dimensions, 1):
-        if for_scoring:
-            lines.append(f"- {d.label}({d.key})：{d.description}")
-        else:
-            lines.append(f"{i}. {d.label}({d.key})：{d.description}")
-    return "\n".join(lines)
+logger = logging.getLogger(__name__)
 
 
 def build_tools() -> List[dict]:
@@ -58,9 +48,13 @@ def build_host_tools() -> List[dict]:
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "content": {
+                        "label": {
                             "type": "string",
-                            "description": "提炼的观点，不超过30字"
+                            "description": "该观点的简短标题，不超过10字，用于在图谱中显示"
+                        },
+                        "description": {
+                            "type": "string",
+                            "description": "该观点的详细描述，不超过30字，补充说明观点的具体内容"
                         },
                         "parent": {
                             "type": "string",
@@ -75,11 +69,293 @@ def build_host_tools() -> List[dict]:
                             "description": "截取Agent发言中与该观点直接相关的原话片段（不是全部发言，而是最相关的那几句）"
                         }
                     },
-                    "required": ["content", "source_agent", "quote"]
+                    "required": ["label", "description", "source_agent", "quote"]
                 }
             }
         }
     ]
+
+
+def build_diverge_speak_tools(
+    max_original: int = 2,
+    max_derivative: int = 1,
+    strategy: str = "diverge",
+    baseline_mode: bool = False,
+) -> List[dict]:
+    """发散轮结构化输出工具定义：submit_viewpoints（Agent 提交结构化观点）。
+
+    根据策略和配置动态生成 viewpoints 的 description，使 LLM 感知正确的数量要求。
+    baseline 模式：总共最多 N 个，不区分类型。
+    """
+    # 构建 viewpoints description
+    if baseline_mode:
+        total = max(max_original, max_derivative)
+        vp_desc = f"观点列表，总共最多{total}个观点，类型自选（original或derivative均可）。"
+    else:
+        vp_parts = []
+        if strategy == "deep_cultivate":
+            if max_derivative > 0:
+                vp_parts.append(f"深耕轮提交最多{max_derivative}个衍生观点")
+            if max_original > 0:
+                vp_parts.append(f"最多{max_original}个原创观点")
+        else:
+            if max_original > 0:
+                vp_parts.append(f"提交最多{max_original}个原创观点")
+            if max_derivative > 0:
+                vp_parts.append(f"最多{max_derivative}个衍生观点")
+        vp_desc = "观点列表。" + "，".join(vp_parts) + "。" if vp_parts else "观点列表。"
+
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "submit_viewpoints",
+                "description": "提交本轮的结构化观点。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "viewpoints": {
+                            "type": "array",
+                            "description": vp_desc,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string", "description": "观点标题，一句话吸引人的标题（10字左右）"},
+                                    "description": {"type": "string", "description": "观点简述，用2-3句话解释这个点子具体是什么"},
+                                    "source_type": {
+                                        "type": "string",
+                                        "enum": ["original", "derivative"],
+                                        "description": "来源类型：original=完全原创，derivative=基于已有节点的衍生"
+                                    },
+                                    "parent_node_id": {
+                                        "type": "string",
+                                        "description": "（仅 derivative 需要）衍生来源的父节点 ID，从知识图谱中选择（如 node_xxxxxxxx）。original 类型无需填写，填写也会被忽略。"
+                                    },
+                                },
+                                "required": ["label", "description", "source_type"],
+                            },
+                        }
+                    },
+                    "required": ["viewpoints"],
+                },
+            },
+        }
+    ]
+
+
+def build_curation_tools() -> List[dict]:
+    """主持人精选工具定义：submit_selections（从候选论点中精选指定数量的 ID）。"""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "submit_selections",
+                "description": "提交精选的论点 ID 列表，从候选中选出最有价值的论点。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "selected_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "精选的论点 ID 列表",
+                        },
+                    },
+                    "required": ["selected_ids"],
+                },
+            },
+        }
+    ]
+
+
+async def _dedup_same_round(viewpoints: List[dict], merger) -> List[dict]:
+    """同轮观点语义去重（阶段 1.5，代码驱动）。
+
+    使用 merger 的嵌入向量能力计算两两相似度，
+    超过 AppConfig.PARENT_MATCH_THRESHOLD 的观点聚类合并，
+    保留描述最长的观点作为代表，合并其他观点的 quote。
+    """
+    n = len(viewpoints)
+    if n <= 1:
+        return viewpoints
+
+    texts = [v["description"] or v["label"] for v in viewpoints]
+    try:
+        emb_map = await merger._get_embeddings_batch(texts)
+    except Exception as e:
+        logger.warning(f"_dedup_same_round embedding failed: {e}")
+        return viewpoints
+
+    from services.conclusion_merger import _cosine_similarity
+
+    sim_matrix = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        emb_i = emb_map.get(texts[i])
+        if not emb_i:
+            continue
+        for j in range(i + 1, n):
+            emb_j = emb_map.get(texts[j])
+            if not emb_j:
+                continue
+            s = _cosine_similarity(emb_i, emb_j)
+            sim_matrix[i][j] = s
+            sim_matrix[j][i] = s
+
+    assigned = [False] * n
+    clusters: Dict[int, List[int]] = {}
+    threshold = AppConfig.PARENT_MATCH_THRESHOLD
+
+    for i in range(n):
+        if assigned[i]:
+            continue
+        cluster = [i]
+        assigned[i] = True
+        for j in range(i + 1, n):
+            if assigned[j]:
+                continue
+            if all(sim_matrix[j][k] >= threshold for k in cluster):
+                cluster.append(j)
+                assigned[j] = True
+        clusters[i] = cluster
+
+    deduped = []
+    for members in clusters.values():
+        rep = max(members, key=lambda i: len(viewpoints[i].get("description", "")))
+        merged = dict(viewpoints[rep])
+        extra_quotes = [
+            viewpoints[i].get("quote", "") for i in members if i != rep
+        ]
+        if extra_quotes:
+            merged["quote"] = merged.get("quote", "") + "\n" + "\n".join(extra_quotes)
+
+        # 记录被合并的来源 Agent 及其观点标题
+        merged_from = []
+        for i in members:
+            if i != rep:
+                agent_name = viewpoints[i].get("source_agent", "")
+                label = viewpoints[i].get("label", "")
+                if agent_name and label:
+                    merged_from.append({"agent": agent_name, "label": label})
+        if merged_from:
+            merged["merged_from_agents"] = merged_from
+
+        deduped.append(merged)
+
+    return deduped
+
+
+async def _resolve_parent_id(parent_text: str, kg_service, merger) -> List[str]:
+    """将自然语言父节点文本解析为节点ID列表。
+
+    策略：
+    1. 空文本 → 默认挂到 topic_root
+    2. 精确/包含文本匹配节点 label
+    3. 向量相似度匹配（阈值从 AppConfig.PARENT_MATCH_THRESHOLD 读取）
+    4. 均未匹配 → 默认 topic_root
+    """
+    if not parent_text or not parent_text.strip():
+        return ["topic_root"]
+
+    parent_text = parent_text.strip()
+    nodes = kg_service.get_graph().nodes
+
+    # 直接节点 ID 匹配（如 node_xxxxxxxx）
+    if parent_text.startswith("node_"):
+        for node in nodes:
+            if node.id == parent_text:
+                return [parent_text]
+
+    # 精确匹配（优先匹配 label，其次匹配 description）
+    for node in nodes:
+        if node.label.strip() == parent_text:
+            return [node.id]
+    for node in nodes:
+        desc = (node.description or "").strip()
+        if desc and desc == parent_text:
+            return [node.id]
+
+    # 包含匹配：parent_text 是某节点 label/description 的子串或反之
+    for node in nodes:
+        label = node.label.strip()
+        desc = (node.description or "").strip()
+        if label and (parent_text in label or label in parent_text):
+            return [node.id]
+        if desc and (parent_text in desc or desc in parent_text):
+            return [node.id]
+
+    # 向量相似度匹配（优先使用 description，若为空则回退到 label）
+    try:
+        from services.conclusion_merger import _cosine_similarity
+
+        # 收集所有文本，一次性批量获取嵌入
+        node_texts = []
+        for node in nodes:
+            nt = node.description or node.label
+            if nt:
+                node_texts.append(nt)
+        all_texts = [parent_text] + node_texts
+        emb_map = await merger._get_embeddings_batch(all_texts)
+
+        parent_embedding = emb_map.get(parent_text)
+        if parent_embedding:
+            best_sim = 0.0
+            best_id = None
+            for node in nodes:
+                node_text = node.description or node.label
+                if not node_text:
+                    continue
+                node_embedding = emb_map.get(node_text)
+                if not node_embedding:
+                    continue
+                sim = _cosine_similarity(parent_embedding, node_embedding)
+                if sim > best_sim:
+                    best_sim = sim
+                    best_id = node.id
+            if best_sim >= AppConfig.PARENT_MATCH_THRESHOLD and best_id:
+                return [best_id]
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(f"_resolve_parent vector match failed: {e}")
+
+    # 均未匹配到，默认挂到 topic_root
+    return ["topic_root"]
+
+
+def _truncate_content(label: str, description: str) -> tuple:
+    """清理 label 和 description，不再做长度截断。"""
+    return label.strip(), description.strip()
+
+
+async def _check_duplicate_node(dedup_text: str, kg_service, merger):
+    """语义去重检查，返回 (is_dup, similar_id)。"""
+    existing_nodes = [{"id": n.id, "label": n.description or n.label} for n in kg_service.get_graph().nodes]
+    return await merger.check_duplicate(dedup_text, existing_nodes)
+
+
+async def _create_and_broadcast_node(
+    kg_service, merger, ws_hub,
+    label, description, parent_ids, source_agent,
+    raw_quote, host_quote, dedup_text, turn_id,
+):
+    """创建新节点并广播 node_created 事件，返回 node_id。"""
+    semantic_hash = await merger.compute_semantic_hash(dedup_text)
+    node_id = await kg_service.add_node_from_tool(
+        label=label,
+        description=description,
+        parent_ids=parent_ids,
+        source_agent=source_agent,
+        raw_quote=raw_quote,
+        host_quote=host_quote,
+        semantic_hash=semantic_hash,
+        turn_id=turn_id,
+    )
+    await ws_hub.broadcast_node_created(
+        node_id=node_id,
+        label=label,
+        parent_ids=parent_ids,
+        created_by=source_agent or "host",
+        description=description,
+    )
+    return node_id
 
 
 def make_add_node_executor(kg_service, merger, ws_hub, turn_id: str = "", current_speeches: List[dict] = None):
@@ -92,7 +368,6 @@ def make_add_node_executor(kg_service, merger, ws_hub, turn_id: str = "", curren
         turn_id: 当前轮次标识，用于追踪节点来源轮次
         current_speeches: 当前轮次的发言列表，用于自动查找Agent原话
     """
-    from config import AppConfig
     _speeches = current_speeches or []
 
     def _find_agent_speech(agent_name: str) -> str:
@@ -102,61 +377,9 @@ def make_add_node_executor(kg_service, merger, ws_hub, turn_id: str = "", curren
                 return s.get("content", "")
         return ""
 
-    async def _resolve_parent(parent_text: str) -> List[str]:
-        """将自然语言父节点文本解析为节点ID列表。
-        
-        策略：
-        1. 空文本 → 默认挂到 topic_root
-        2. 精确/包含文本匹配节点 label
-        3. 向量相似度匹配（阈值从 AppConfig.PARENT_MATCH_THRESHOLD 读取）
-        4. 均未匹配 → 默认 topic_root
-        """
-        if not parent_text or not parent_text.strip():
-            return ["topic_root"]
-
-        parent_text = parent_text.strip()
-        nodes = kg_service.get_graph().nodes
-
-        # 精确匹配（忽略首尾空格）
-        for node in nodes:
-            if node.label.strip() == parent_text:
-                return [node.id]
-
-        # 包含匹配：parent_text 是某节点 label 的子串或反之
-        for node in nodes:
-            label = node.label.strip()
-            if label and (parent_text in label or label in parent_text):
-                return [node.id]
-
-        # 向量相似度匹配
-        try:
-            from services.conclusion_merger import _cosine_similarity
-
-            parent_embedding = await merger._get_embedding(parent_text)
-            if parent_embedding:
-                best_sim = 0.0
-                best_id = None
-                for node in nodes:
-                    if not node.label:
-                        continue
-                    node_embedding = await merger._get_embedding(node.label)
-                    if not node_embedding:
-                        continue
-                    sim = _cosine_similarity(parent_embedding, node_embedding)
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_id = node.id
-                if best_sim >= AppConfig.PARENT_MATCH_THRESHOLD and best_id:
-                    return [best_id]
-        except Exception as e:
-            import logging
-            logging.getLogger(__name__).warning(f"_resolve_parent vector match failed: {e}")
-
-        # 均未匹配到，默认挂到 topic_root
-        return ["topic_root"]
-
     async def execute_add_node(arguments: dict) -> str:
-        content = arguments.get("content", "")
+        label = arguments.get("label", "")
+        description = arguments.get("description", "")
         parent_text = arguments.get("parent", "")
         source_agent = arguments.get("source_agent", "")
         host_quote = arguments.get("quote", "")  # 主持人截取的相关原话
@@ -165,43 +388,27 @@ def make_add_node_executor(kg_service, merger, ws_hub, turn_id: str = "", curren
         raw_quote = _find_agent_speech(source_agent)
 
         # 1. 截断超长内容
-        if len(content) > 30:
-            content = content[:30]
+        label, description = _truncate_content(label, description)
 
         # 2. 解析父节点
-        parent_ids = await _resolve_parent(parent_text)
+        parent_ids = await _resolve_parent_id(parent_text, kg_service, merger)
 
-        # 3. 语义去重检查
-        existing_nodes = [{"id": n.id, "label": n.label} for n in kg_service.get_graph().nodes]
-        is_dup, similar_id = await merger.check_duplicate(content, existing_nodes)
+        # 3. 语义去重检查（使用 description 进行语义匹配，若 description 为空则使用 label）
+        dedup_text = description or label
+        is_dup, similar_id = await _check_duplicate_node(dedup_text, kg_service, merger)
 
         if is_dup and similar_id:
             return json.dumps({"node_id": similar_id, "action": "merged", "message": f"观点与已有节点相似，已合并到 {similar_id}"}, ensure_ascii=False)
 
-        # 4. 计算语义哈希
-        semantic_hash = await merger.compute_semantic_hash(content)
-
-        # 5. 创建新节点
-        node_id = await kg_service.add_node_from_tool(
-            content=content,
-            parent_ids=parent_ids,
-            source_agent=source_agent,
-            raw_quote=raw_quote,
-            host_quote=host_quote,
-            semantic_hash=semantic_hash,
-            turn_id=turn_id,
+        # 4. 创建新节点并广播
+        node_id = await _create_and_broadcast_node(
+            kg_service, merger, ws_hub,
+            label=label, description=description, parent_ids=parent_ids,
+            source_agent=source_agent, raw_quote=raw_quote,
+            host_quote=host_quote, dedup_text=dedup_text, turn_id=turn_id,
         )
 
-        # 6. 广播 node_created 事件
-        await ws_hub.broadcast_node_created(
-            node_id=node_id,
-            label=content,
-            parent_ids=parent_ids,
-            created_by=source_agent or "host",
-            description=content
-        )
-
-        return json.dumps({"node_id": node_id, "action": "created", "message": f"已创建新节点: {content}"}, ensure_ascii=False)
+        return json.dumps({"node_id": node_id, "action": "created", "message": f"已创建新节点: {label}"}, ensure_ascii=False)
 
     return execute_add_node
 
@@ -223,476 +430,3 @@ def make_skill_tool_executor(agent_dir: str) -> Callable[[str, dict], str]:
     return executor
 
 
-def build_scoring_tools(dimensions: list[EvalDimension]) -> List[dict]:
-    """构建评分阶段可用 Function Tools 定义列表（read_skill + submit_score）。"""
-    tools = build_tools()
-    properties = {}
-    required = []
-    for d in dimensions:
-        properties[f"{d.key}_score"] = {
-            "type": "integer", "minimum": 1, "maximum": 5,
-            "description": f"{d.label}评分(1-5)"
-        }
-        properties[f"{d.key}_comment"] = {
-            "type": "string",
-            "description": f"{d.label}评价"
-        }
-        required.extend([f"{d.key}_score", f"{d.key}_comment"])
-
-    tools.append({
-        "type": "function",
-        "function": {
-            "name": "submit_score",
-            "description": f"提交{len(dimensions)}个维度的独立评分。每个维度1-5分整数，附一句评价。",
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-                "required": required,
-            },
-        },
-    })
-    return tools
-
-
-def build_dedup_vote_tools() -> List[dict]:
-    """构建去重投票阶段可用 Function Tools 定义列表（read_skill + vote_dedup）。"""
-    tools = build_tools()
-    tools.append({
-        "type": "function",
-        "function": {
-            "name": "vote_dedup",
-            "description": "对当前论点是否与已讨论节点重复进行投票。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "vote": {
-                        "type": "string",
-                        "enum": ["duplicate", "not_duplicate"],
-                        "description": "duplicate=重复, not_duplicate=不重复"
-                    },
-                    "reason": {
-                        "type": "string",
-                        "description": "投票理由"
-                    }
-                },
-                "required": ["vote", "reason"],
-            },
-        },
-    })
-    return tools
-
-
-def make_scoring_tool_executor(
-    agent_dir: str,
-    score_collector: List[dict],
-    node_id: str,
-    agent_id: str,
-    agent_name: str,
-    timestamp_fn: Callable[[], str],
-    dimensions: list[EvalDimension],
-) -> Callable[[str, dict], str]:
-    """返回一个 tool_executor，支持 read_skill 和 submit_score。
-
-    Args:
-        agent_dir: Agent的技能目录
-        score_collector: 共享的可变列表，用于收集评分记录
-        node_id: 当前评估的节点ID
-        agent_id: 当前Agent的ID
-        agent_name: 当前Agent的名称
-        timestamp_fn: 获取当前时间戳的函数
-        dimensions: 评价维度列表
-    """
-    dim_keys = [d.key for d in dimensions]
-    dim_count = len(dim_keys)
-
-    def executor(tool_name: str, tool_args: dict) -> str:
-        if tool_name == "read_skill":
-            filename = tool_args.get("filename", "")
-            if not filename:
-                return prompt_config.TOOL_ERROR_MISSING_PARAM
-            content = load_skill_file(agent_dir, filename)
-            if not content:
-                return prompt_config.TOOL_ERROR_FILE_NOT_FOUND.format(filename=filename)
-            return content
-        elif tool_name == "submit_score":
-            records = []
-            for dim_key in dim_keys:
-                score_key = f"{dim_key}_score"
-                comment_key = f"{dim_key}_comment"
-                score = tool_args.get(score_key)
-                comment = tool_args.get(comment_key, "")
-                if score is not None:
-                    try:
-                        score = int(score)
-                        if 1 <= score <= 5:
-                            records.append({
-                                "agent_id": agent_id,
-                                "agent_name": agent_name,
-                                "node_id": node_id,
-                                "dimension": dim_key,
-                                "score": score,
-                                "comment": comment,
-                                "timestamp": timestamp_fn(),
-                            })
-                    except (ValueError, TypeError):
-                        pass
-
-            if len(records) == dim_count:
-                score_collector.extend(records)
-                return json.dumps(
-                    {"status": "ok", "message": f"{dim_count}个维度评分已提交"},
-                    ensure_ascii=False,
-                )
-            return json.dumps(
-                {"status": "error", "message": f"需要提交{dim_count}个维度的评分，当前仅收到{len(records)}个"},
-                ensure_ascii=False,
-            )
-        return prompt_config.TOOL_ERROR_UNKNOWN.format(tool_name=tool_name)
-
-    return executor
-
-
-def make_dedup_vote_tool_executor(
-    agent_dir: str,
-    vote_collector: List[dict],
-    node_id: str,
-    agent_id: str,
-    agent_name: str,
-    timestamp_fn: Callable[[], str],
-) -> Callable[[str, dict], str]:
-    """返回一个 tool_executor，支持 read_skill 和 vote_dedup。
-
-    Args:
-        agent_dir: Agent的技能目录
-        vote_collector: 共享的可变列表，用于收集投票记录
-        node_id: 当前评估的节点ID
-        agent_id: 当前Agent的ID
-        agent_name: 当前Agent的名称
-        timestamp_fn: 获取当前时间戳的函数
-    """
-
-    def executor(tool_name: str, tool_args: dict) -> str:
-        if tool_name == "read_skill":
-            filename = tool_args.get("filename", "")
-            if not filename:
-                return prompt_config.TOOL_ERROR_MISSING_PARAM
-            content = load_skill_file(agent_dir, filename)
-            if not content:
-                return prompt_config.TOOL_ERROR_FILE_NOT_FOUND.format(filename=filename)
-            return content
-        elif tool_name == "vote_dedup":
-            vote_val = tool_args.get("vote", "")
-            reason = tool_args.get("reason", "")
-            if vote_val in ("duplicate", "not_duplicate"):
-                vote_record = {
-                    "agent_id": agent_id,
-                    "agent_name": agent_name,
-                    "node_id": node_id,
-                    "vote": vote_val,
-                    "reason": reason,
-                    "timestamp": timestamp_fn(),
-                }
-                vote_collector.append(vote_record)
-                return json.dumps(
-                    {"status": "ok", "message": f"去重投票已记录: {vote_val}"},
-                    ensure_ascii=False,
-                )
-            return json.dumps(
-                {"status": "error", "message": "无效的投票值，请使用 duplicate 或 not_duplicate"},
-                ensure_ascii=False,
-            )
-        return prompt_config.TOOL_ERROR_UNKNOWN.format(tool_name=tool_name)
-
-    return executor
-
-# ════════════════════════════════════════════════════════════════════════════
-# 三阶段流程新增上下文构建函数
-# ════════════════════════════════════════════════════════════════════════════
-
-def build_verdict_vote_context(
-    topic_label: str,
-    host_summary: str,
-    agent_state: AgentState,
-    cfg,
-) -> List[Dict[str, str]]:
-    """构建裁决投票上下文"""
-    instruction = cfg.verdict_vote_instruction.format(
-        topic_label=topic_label,
-        host_summary=host_summary,
-    )
-    system_prompt = prompt_config.PERSONA_TEMPLATE.format(
-        name=agent_state.name, personality=agent_state.personality
-    )
-    return [
-        {"role": "user", "content": instruction},
-        {"role": "system", "content": system_prompt},
-    ]
-
-
-def build_host_summarize_context(
-    topic_label: str,
-    discussion_summary: str,
-    cfg,
-) -> List[Dict[str, str]]:
-    """构建主持人总结上下文"""
-    instruction = cfg.host_summarize_instruction.format(
-        topic_label=topic_label,
-        discussion_summary=discussion_summary,
-    )
-    return [
-        {"role": "user", "content": instruction},
-        {"role": "system", "content": cfg.HOST_SUMMARIZE_SYSTEM}
-    ]
-
-
-def build_diverge_speak_context(
-    topic: str,
-    topic_description: str,
-    core_topics_summary: str,
-    recent_speeches_xml: str,
-    agent_state: AgentState,
-    cfg,
-) -> List[Dict[str, str]]:
-    """构建发散轮发言上下文"""
-    system_lines = _build_diverge_system_parts(
-        topic_description, agent_state
-    )
-    return [
-        {"role": "user", "content": _build_diverge_instruction(topic, core_topics_summary, recent_speeches_xml)},
-        {"role": "system", "content": "\n".join(system_lines)},
-    ]
-
-
-def _build_diverge_system_parts(
-    topic_description: str,
-    agent_state: AgentState,
-) -> List[str]:
-    """构建发散轮系统提示词各部分（包含 skills），供 tool call 第一轮使用"""
-    system_lines = [
-        prompt_config.PERSONA_TEMPLATE.format(
-            name=agent_state.name, personality=agent_state.personality
-        ),
-    ]
-    if agent_state.skills_manifest:
-        system_lines.append(prompt_config.SKILLS_MANIFEST_HEADER.format(manifest=agent_state.skills_manifest))
-        system_lines.append(prompt_config.SKILLS_TOOL_INSTRUCTION)
-    if topic_description:
-        system_lines.append(f"【主题描述】{topic_description}")
-    system_lines.append(prompt_config.DIVERGE_RULES)
-    return system_lines
-
-
-def build_diverge_system_prompt_for_tool_after(
-    topic_description: str,
-    agent_state: AgentState,
-) -> str:
-    """构建工具调用后的轻量级系统提示词（不含 skills 部分）"""
-    system_lines = [
-        prompt_config.PERSONA_TEMPLATE.format(
-            name=agent_state.name, personality=agent_state.personality
-        ),
-    ]
-    if topic_description:
-        system_lines.append(f"【主题描述】{topic_description}")
-    system_lines.append(prompt_config.DIVERGE_RULES)
-    return "\n".join(system_lines)
-
-
-def _build_diverge_instruction(
-    topic: str,
-    core_topics_summary: str,
-    recent_speeches_xml: str,
-) -> str:
-    """构建发散轮 user 指令"""
-    return prompt_config.diverge_speak_instruction.format(
-        topic=topic,
-        core_topics_summary=core_topics_summary,
-        recent_speeches_xml=recent_speeches_xml,
-    )
-
-
-def build_eval_dedup_host_context(
-    node_label: str,
-    host_quotes_text: str,
-    discussed_nodes: List[Dict[str, Any]],
-    cfg,
-) -> List[Dict[str, str]]:
-    """构建主持人去重检查上下文"""
-    nodes_text = "\n".join(
-        f"- [{n.get('node_id', '')}] {n.get('label', '')}: {n.get('description', '')}"
-        for n in discussed_nodes
-    ) if discussed_nodes else "（空）"
-
-    instruction = cfg.EVAL_DEDUP_HOST_INSTRUCTION.format(
-        node_label=node_label,
-        host_quotes_text=host_quotes_text,
-        discussed_nodes=nodes_text,
-    )
-    return [
-        {"role": "system", "content": cfg.HOST_DECIDE_SYSTEM},
-        {"role": "user", "content": instruction},
-    ]
-
-
-def build_eval_dedup_vote_context(
-    node_label: str,
-    host_quotes_text: str,
-    host_duplicate_node_label: str,
-    host_reason: str,
-    agent_state: AgentState,
-    cfg,
-) -> List[Dict[str, str]]:
-    """构建Agent去重投票上下文"""
-    instruction = cfg.EVAL_DEDUP_VOTE_INSTRUCTION.format(
-        node_label=node_label,
-        host_quotes_text=host_quotes_text,
-        host_duplicate_node_label=host_duplicate_node_label,
-        host_reason=host_reason,
-    )
-    system_lines = [
-        prompt_config.PERSONA_TEMPLATE.format(
-            name=agent_state.name, personality=agent_state.personality
-        ),
-    ]
-    if agent_state.skills_manifest:
-        system_lines.append(prompt_config.SKILLS_MANIFEST_HEADER.format(manifest=agent_state.skills_manifest))
-        system_lines.append(prompt_config.CONVERGENCE_TOOL_INSTRUCTION)
-
-    return [
-        {"role": "system", "content": "\n".join(system_lines)},
-        {"role": "user", "content": instruction},
-    ]
-
-
-def build_eval_structured_discuss_context(
-    node_label: str,
-    host_quotes_text: str,
-    other_speeches: str,
-    agent_state: AgentState,
-    cfg,
-    dimensions: list[EvalDimension],
-    conv_guidance: str = "",
-) -> List[Dict[str, str]]:
-    """构建结构化讨论上下文"""
-    # 如果有指导语，添加前缀
-    conv_guidance_text = ""
-    if conv_guidance and conv_guidance.strip():
-        conv_guidance_text = f"【大方向指导】\n{conv_guidance.strip()}\n\n"
-    
-    dim_desc = build_dimension_descriptions(dimensions, for_scoring=False)
-    instruction = cfg.EVAL_STRUCTURED_DISCUSS_INSTRUCTION.format(
-        node_label=node_label,
-        host_quotes_text=host_quotes_text,
-        other_speeches=other_speeches,
-        conv_guidance=conv_guidance_text,
-        dimension_descriptions=dim_desc,
-    )
-    system_lines = [
-        prompt_config.PERSONA_TEMPLATE.format(
-            name=agent_state.name, personality=agent_state.personality
-        ),
-    ]
-    if agent_state.skills_manifest:
-        system_lines.append(prompt_config.SKILLS_MANIFEST_HEADER.format(manifest=agent_state.skills_manifest))
-        system_lines.append(prompt_config.SKILLS_TOOL_INSTRUCTION)
-    system_lines.append(prompt_config.ANTI_CONFORMITY_HINT)
-
-    return [
-        {"role": "system", "content": "\n".join(system_lines)},
-        {"role": "user", "content": instruction},
-    ]
-
-
-def build_eval_scoring_context(
-    node_label: str,
-    host_quotes_text: str,
-    discussion_speeches: str,
-    agent_state: AgentState,
-    cfg,
-    dimensions: list[EvalDimension],
-    conv_guidance: str = "",
-) -> List[Dict[str, str]]:
-    """构建独立评分上下文"""
-    # 如果有指导语，添加前缀
-    conv_guidance_text = ""
-    if conv_guidance and conv_guidance.strip():
-        conv_guidance_text = f"【大方向指导】\n{conv_guidance.strip()}\n\n"
-    
-    dim_desc = build_dimension_descriptions(dimensions, for_scoring=True)
-    instruction = cfg.EVAL_SCORING_INSTRUCTION.format(
-        node_label=node_label,
-        host_quotes_text=host_quotes_text,
-        discussion_speeches=discussion_speeches,
-        conv_guidance=conv_guidance_text,
-        dimension_descriptions=dim_desc,
-    )
-    system_lines = [
-        prompt_config.PERSONA_TEMPLATE.format(
-            name=agent_state.name, personality=agent_state.personality
-        ),
-    ]
-    if agent_state.skills_manifest:
-        system_lines.append(prompt_config.SKILLS_MANIFEST_HEADER.format(manifest=agent_state.skills_manifest))
-        system_lines.append(prompt_config.CONVERGENCE_TOOL_INSTRUCTION)
-
-    return [
-        {"role": "system", "content": "\n".join(system_lines)},
-        {"role": "user", "content": instruction},
-    ]
-
-
-def build_eval_abstract_context(
-    node_label: str,
-    host_quotes_text: str,
-    discussion_speeches: str,
-    agent_state: AgentState,
-    cfg,
-    conv_guidance: str = "",
-) -> List[Dict[str, str]]:
-    """构建Agent可复用性提炼上下文"""
-    # 如果有指导语，添加前缀
-    conv_guidance_text = ""
-    if conv_guidance and conv_guidance.strip():
-        conv_guidance_text = f"【大方向指导】\n{conv_guidance.strip()}\n\n"
-    
-    instruction = cfg.EVAL_ABSTRACT_INSTRUCTION.format(
-        node_label=node_label,
-        host_quotes_text=host_quotes_text,
-        discussion_speeches=discussion_speeches,
-        conv_guidance=conv_guidance_text,
-    )
-    system_lines = [
-        prompt_config.PERSONA_TEMPLATE.format(
-            name=agent_state.name, personality=agent_state.personality
-        ),
-    ]
-    if agent_state.skills_manifest:
-        system_lines.append(prompt_config.SKILLS_MANIFEST_HEADER.format(manifest=agent_state.skills_manifest))
-
-    return [
-        {"role": "system", "content": "\n".join(system_lines)},
-        {"role": "user", "content": instruction},
-    ]
-
-
-def build_eval_host_merge_context(
-    node_label: str,
-    host_quotes_text: str,
-    agent_abstractions: List[Dict[str, Any]],
-    cfg,
-) -> List[Dict[str, str]]:
-    """构建主持人收敛合并上下文"""
-    abstractions_text = "\n".join(
-        f"- {a.get('agent_name', '')}: {a.get('abstraction', '')}"
-        for a in agent_abstractions
-    ) if agent_abstractions else "（无）"
-
-    instruction = cfg.EVAL_HOST_MERGE_ABSTRACTION_INSTRUCTION.format(
-        node_label=node_label,
-        host_quotes_text=host_quotes_text,
-        agent_abstractions=abstractions_text,
-    )
-    return [
-        {"role": "system", "content": cfg.HOST_DECIDE_SYSTEM},
-        {"role": "user", "content": instruction},
-    ]

@@ -5,31 +5,57 @@ const api = axios.create({
   timeout: 10000
 })
 
-// Agents API（只读）
+// Agents API
 export const agentsApi = {
   getAll: () => api.get('/agents'),
   get: (id) => api.get(`/agents/${id}`),
-  getSkills: (id) => api.get(`/agents/${id}/skills`)
+  getSkills: (id) => api.get(`/agents/${id}/skills`),
+  update: (id, data) => api.put(`/agents/${id}`, data),
+  generateCandidates: ({ topic, description = '', phase = 'div', countMin = 4, countMax = 6, evalDimensions = null }) =>
+    api.post('/agents/generate-candidates', {
+      topic, description, phase,
+      count_min: countMin, count_max: countMax,
+      eval_dimensions: evalDimensions
+    }, { timeout: 60000 }),
+  generateSkills: ({ agents, topic, description = '', phase = 'div', eval_dimensions = [] }) =>
+    api.post('/agents/generate-skills', {
+      agents, topic, description, phase, eval_dimensions
+    }, { timeout: 300000 })
 }
 
 // Session API
 export const sessionApi = {
   getStatus: () => api.get('/session'),
+  getAgents: () => api.get('/session/agents'),
+  getSessionLlmCalls: () => api.get('/session/llm-calls'),
   start: (config) => api.post('/session/start', config),
   reset: () => api.post('/session/reset'),
   control: (action, targetPhase = null) => api.post('/session/control', { action, target_phase: targetPhase }),
   confirmTopics: (sessionId, topics, convGuidance = '') =>
     api.post('/session/confirm-topics', { session_id: sessionId, topics, conv_guidance: convGuidance }),
-  step: (sessionId, autoMode = null) => api.post('/session/step', { session_id: sessionId, auto_mode: autoMode })
+  step: (sessionId, autoMode = null, strategyConfig = null) => {
+      const payload = { session_id: sessionId, auto_mode: autoMode }
+      if (strategyConfig) {
+        if (strategyConfig.diverge_max_original !== undefined) payload.diverge_max_original = strategyConfig.diverge_max_original
+        if (strategyConfig.diverge_max_derivative !== undefined) payload.diverge_max_derivative = strategyConfig.diverge_max_derivative
+        if (strategyConfig.deep_cultivate_max_derivative !== undefined) payload.deep_cultivate_max_derivative = strategyConfig.deep_cultivate_max_derivative
+        if (strategyConfig.deep_cultivate_max_original !== undefined) payload.deep_cultivate_max_original = strategyConfig.deep_cultivate_max_original
+      }
+      return api.post('/session/step', payload)
+    },
+  generateDescription: (topic) =>
+    api.post('/session/generate-description', { topic }, { timeout: 60000 }),
+  generateWarmStart: (topic, topicDescription = '') =>
+    api.post('/session/generate-warm-start', { topic, topic_description: topicDescription }, { timeout: 60000 })
 }
 
 // Config & Graph API（只读数据查询）
 export const configApi = {
   getGraph: () => api.get('/config/graph'),
+  scoreGraph: () => api.post('/config/graph/score', {}, { timeout: 60000 }),
   getActionLogs: (limit = 100) => api.get(`/config/logs/actions?limit=${limit}`),
   getRejectedLogs: (limit = 100) => api.get(`/config/logs/rejected?limit=${limit}`),
   getLlmLogs: (limit = 50, caller = '') => api.get('/config/logs/llm', { params: { limit, caller } }),
-  getVerdicts: () => api.get('/config/verdicts'),
   importGraph: async (file) => {
     const formData = new FormData()
     formData.append('file', file)
@@ -63,5 +89,7 @@ export const snapshotApi = {
 export const dimensionApi = {
   get: () => api.get('/config/eval-dimensions'),
   save: (dimensions) => api.put('/config/eval-dimensions', { dimensions }),
-  reset: () => api.delete('/config/eval-dimensions')
+  reset: () => api.delete('/config/eval-dimensions'),
+  generate: (topic, topicDescription = '') =>
+    api.post('/config/eval-dimensions/generate', { topic, topic_description: topicDescription }, { timeout: 60000 })
 }

@@ -1,0 +1,10 @@
+# AIBrainStorm MCP Server 依赖
+# 安装方式: pip install -r backend/requirements.txt -r mcp_requirements.txt
+
+# 继承后端核心依赖（通过上面的安装命令）
+
+# MCP Server
+mcp[cli]>=1.0.0
+starlette>=0.37.0
+uvicorn[standard]>=0.29.0
+sse-starlette>=1.6.0

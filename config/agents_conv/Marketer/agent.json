@@ -4,9 +4,15 @@
   "personality": "精明的商业鹰眼，时刻追问“谁买单、竞品在干嘛”。",
   "avatar_url": "/static/avatars/Marketer.png",
   "llm_params": {
-    "temperature": 0.22, 
-    "top_p": 0.95, 
-    "presence_penalty": 0.2, 
+    "temperature": 0.22,
+    "top_p": 0.95,
+    "presence_penalty": 0.2,
     "frequency_penalty": 0.1
-  }
+  },
+  "eval_dimension_keys": [
+    "novelty",
+    "impact",
+    "feasibility",
+    "reuse"
+  ]
 }

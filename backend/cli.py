@@ -15,6 +15,7 @@ AIBrainStorm CLI 调试工具
 
 import argparse
 import asyncio
+import os
 import sys
 
 from cli.models import CLIConfig, CLIMode
@@ -46,7 +47,9 @@ def parse_args() -> CLIConfig:
         "--host", "-H", default="localhost", help="后端地址 (默认: localhost)"
     )
     parser.add_argument(
-        "--port", "-p", type=int, default=8001, help="后端端口 (默认: 8001)"
+        "--port", "-p", type=int,
+        default=int(os.environ.get("BACKEND_PORT", "8001")),
+        help="后端端口 (默认: 8001，可被 BACKEND_PORT 环境变量覆盖)"
     )
     parser.add_argument(
         "--topic", "-t", default=None, help="头脑风暴主题（跳过交互式输入）"
@@ -66,6 +69,14 @@ def parse_args() -> CLIConfig:
     parser.add_argument(
         "--no-color", action="store_true", help="禁用彩色输出"
     )
+    parser.add_argument(
+        "--auto", action="store_true",
+        help="Auto 模式：自动生成主题描述、评分维度和 Agent，然后启动头脑风暴"
+    )
+    parser.add_argument(
+        "--no-cache", action="store_true",
+        help="禁用 DashScope 显式缓存（默认开启，可节省约 90%% Token 费用）"
+    )
 
     args = parser.parse_args()
 
@@ -80,6 +91,8 @@ def parse_args() -> CLIConfig:
         warm_start_anchors=args.warm_start,
         attach=args.attach,
         no_color=args.no_color,
+        auto_mode=args.auto,
+        enable_explicit_cache=not args.no_cache,
     )
 
 

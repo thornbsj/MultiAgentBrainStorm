@@ -2,6 +2,7 @@
 多Agent头脑风暴 FastAPI 主应用入口
 """
 import logging
+import logging.handlers
 import os
 from contextlib import asynccontextmanager
 
@@ -16,7 +17,7 @@ from routers.config_router import router as config_router
 from routers.session import router as session_router
 from ws.hub import manager as ws_manager
 
-# ── 日志配置：所有模块输出到控制台 ─────────────────────────────────────
+# ── 日志配置：控制台 + LLM调用文件日志 ─────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
@@ -25,6 +26,22 @@ logging.basicConfig(
         logging.StreamHandler()  # 只输出到控制台
     ]
 )
+
+# ── LLM 调用专用文件日志（滚动，10MB/文件，保留3份备份）──────────────
+_llm_file_handler = logging.handlers.RotatingFileHandler(
+    app_config.LLM_FILE_LOG_PATH,
+    maxBytes=10 * 1024 * 1024,  # 10MB
+    backupCount=3,
+    encoding="utf-8",
+)
+_llm_file_handler.setFormatter(logging.Formatter(
+    "%(asctime)s | %(levelname)-8s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+))
+llm_logger = logging.getLogger("llm_calls")
+llm_logger.setLevel(logging.INFO)
+llm_logger.addHandler(_llm_file_handler)
+llm_logger.propagate = False  # 不重复输出到控制台
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +52,10 @@ async def lifespan(app: FastAPI):
     app_config.ensure_dirs()
     logger.info(f"BrainStorm backend started. Project root: {app_config.PROJECT_ROOT}")
     logger.info(f"API Key configured: {'yes' if app_config.DASHSCOPE_API_KEY else 'NO - set DASHSCOPE_API_KEY'}")
+    ws_manager.start_heartbeat()
     yield
-    # Shutdown logic (if any)
+    # Shutdown logic
+    ws_manager.stop_heartbeat()
 
 
 app = FastAPI(
@@ -49,7 +68,7 @@ app = FastAPI(
 # ── CORS配置（允许前端开发服务器）──────────────────────────────────────
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173"],
+    allow_origins=app_config.ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -80,8 +99,12 @@ async def websocket_endpoint(websocket: WebSocket):
             try:
                 data = await websocket.receive_text()
                 msg = json.loads(data)
+                if msg.get("type") == "pong":
+                    ws_manager.record_pong(websocket)
+                    continue
                 await _handle_client_message(msg)
-            except Exception:
+            except Exception as e:
+                logger.debug(f"WebSocket 消息处理异常: {e}")
                 break
     except WebSocketDisconnect:
         pass
@@ -116,7 +139,7 @@ if __name__ == "__main__":
     uvicorn.run(
         "main:app",
         host="0.0.0.0",
-        port=8001,
+        port=app_config.BACKEND_PORT,
         reload=True,
         log_level="info"
     )

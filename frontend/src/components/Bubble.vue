@@ -1,30 +1,7 @@
 <template>
   <div class="bubble" :class="[bubbleClass, isSystem && 'bubble-system', isError && 'bubble-error']">
-    <!-- 主持人决策气泡 -->
-    <template v-if="isHostDecision">
-      <div class="bubble-header">
-        <div class="bubble-avatar">
-          <div class="avatar-host">🎯</div>
-        </div>
-        <div class="bubble-meta">
-          <span class="bubble-agent-name">主持人决策</span>
-          <span class="decision-action-badge" :class="decisionActionClass">
-            {{ decisionActionLabel }}
-          </span>
-        </div>
-        <span class="bubble-time">{{ formatTime(timestamp) }}</span>
-      </div>
-      <div class="bubble-body host-decision-body">
-        <div class="decision-reason">{{ content }}</div>
-        <div v-if="bubble.action === 'continue' && bubble.continue_agents?.length" class="decision-next-speakers">
-          <span class="next-speakers-label">下一轮优先发言：</span>
-          <span v-for="speaker in bubble.continue_agents" :key="speaker" class="speaker-tag">{{ speaker }}</span>
-        </div>
-      </div>
-    </template>
-
     <!-- 主持人提炼中气泡 -->
-    <template v-else-if="isHostExtracting">
+    <template v-if="isHostExtracting">
       <div class="bubble-host-extracting">
         <div class="bubble-avatar">
           <div class="avatar-host">🧠</div>
@@ -44,36 +21,11 @@
       </div>
     </template>
 
-    <!-- 投票结果气泡 -->
-    <template v-else-if="isVoteResult">
-      <div class="bubble-header">
-        <div class="bubble-avatar">
-          <div class="avatar-vote-result">🗳️</div>
-        </div>
-        <div class="bubble-meta">
-          <span class="bubble-agent-name">投票汇总</span>
-        </div>
-        <span class="bubble-time">{{ formatTime(timestamp) }}</span>
-      </div>
-      <div class="bubble-body vote-result-body">
-        <div v-if="content" class="vote-summary-text">{{ content }}</div>
-        <div v-if="bubble.votes_summary" class="vote-bars">
-          <div v-for="(count, label) in bubble.votes_summary" :key="label" class="vote-bar-item">
-            <span class="vote-bar-label">{{ voteLabel(label) }}</span>
-            <div class="vote-bar-track">
-              <div class="vote-bar-fill" :class="'vote-fill-' + label" :style="{ width: votePercent(count) + '%' }"></div>
-            </div>
-            <span class="vote-bar-count">{{ count }}</span>
-          </div>
-        </div>
-      </div>
-    </template>
-
     <!-- Agent气泡 -->
     <template v-else-if="!isSystem && !isError">
       <div class="bubble-header">
         <div class="bubble-avatar">
-          <img v-if="avatar" :src="avatarUrl(avatar)" :alt="agentName" @error="onAvatarError" />
+          <img v-if="avatar && !avatarFailed" :src="avatarUrl(avatar)" :alt="agentName" @error="onAvatarError" />
           <div v-else class="avatar-default">{{ agentName?.charAt(0) }}</div>
         </div>
         <div class="bubble-meta">
@@ -96,8 +48,16 @@
         <div class="thinking-content markdown-content" v-html="render(thinking)"></div>
       </details>
       
-      <!-- Answer 部分 -->
-      <div class="bubble-body markdown-content" v-html="render(content)"></div>
+      <!-- think 气泡：可折叠，默认折叠 -->
+      <details v-if="action === 'think'" class="think-collapse">
+        <summary class="think-toggle-summary">
+          <span class="think-hint">点击展开思考内容</span>
+          <span class="think-arrow">▶</span>
+        </summary>
+        <div class="bubble-body markdown-content" v-html="render(content)"></div>
+      </details>
+      <!-- 普通气泡 -->
+      <div v-else class="bubble-body markdown-content" v-html="render(content)"></div>
     </template>
 
     <!-- 系统消息 -->
@@ -108,7 +68,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useMarkdown } from '../composables/useMarkdown.js'
 import { useAvatarCache } from '../composables/useAvatarCache.js'
 
@@ -127,56 +87,26 @@ const props = defineProps({
 const { render } = useMarkdown()
 const { avatarUrl } = useAvatarCache()
 
+const avatarFailed = ref(false)
+
 const isSystem = computed(() => props.type === 'system')
 const isError = computed(() => props.type === 'error')
-const isHostDecision = computed(() => props.type === 'host_decision')
 const isHostExtracting = computed(() => props.type === 'host_extracting')
 const isHostExtractDone = computed(() => props.type === 'host_extract_done')
-const isVoteResult = computed(() => props.type === 'vote_result')
 
 const bubbleClass = computed(() => {
-  if (isHostDecision.value) return 'bubble-host-decision'
   if (isHostExtracting.value) return 'bubble-host-extracting-wrap'
   if (isHostExtractDone.value) return 'bubble-host-extract-done-wrap'
-  if (isVoteResult.value) return 'bubble-vote-result'
   return `bubble-${props.action}`
 })
 
 const actionLabel = computed(() => ({
   speak: '💬 发言',
-  think: '🧠 思考',
-  vote: '🗳️ 投票'
+  think: '🧠 思考'
 }[props.action] || props.action))
 
-const decisionActionClass = computed(() => {
-  const act = props.bubble?.action || props.action
-  return act === 'continue' ? 'decision-continue' : 'decision-stop'
-})
-
-const decisionActionLabel = computed(() => {
-  const act = props.bubble?.action || props.action
-  return act === 'continue' ? '继续' : '停止'
-})
-
-// 投票结果辅助
-const totalVotes = computed(() => {
-  const summary = props.bubble?.votes_summary
-  if (!summary) return 0
-  return Object.values(summary).reduce((s, v) => s + v, 0)
-})
-
-function votePercent(count) {
-  if (totalVotes.value === 0) return 0
-  return Math.round((count / totalVotes.value) * 100)
-}
-
-function voteLabel(key) {
-  const map = { adopt: '采纳', accept: '采纳', pending: '待定', reject: '拒绝', approve: '赞成', oppose: '反对', abstain: '弃权' }
-  return map[key] || key
-}
-
-function onAvatarError(e) {
-  e.target.style.display = 'none'
+function onAvatarError() {
+  avatarFailed.value = true
 }
 
 function formatTime(ts) {
@@ -219,19 +149,6 @@ function formatTime(ts) {
   padding: 8px 16px;
 }
 
-/* 主持人决策气泡 */
-.bubble-host-decision {
-  background: #fdf2e9;
-  border-left-color: #fadb14;
-  border-image: linear-gradient(to bottom, #fadb14, #d4a017) 1;
-}
-
-/* 投票结果气泡 */
-.bubble-vote-result {
-  background: #e8f0fe;
-  border-left-color: #69c0ff;
-}
-
 .bubble-header {
   display: flex;
   align-items: center;
@@ -272,16 +189,6 @@ function formatTime(ts) {
   justify-content: center;
   font-size: 14px;
 }
-.avatar-vote-result {
-  width: 28px;
-  height: 28px;
-  background: linear-gradient(135deg, #69c0ff, #4f9cf9);
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-}
 
 .bubble-meta { display: flex; align-items: center; gap: 6px; flex: 1; }
 .bubble-agent-name { font-size: 13px; font-weight: 600; color: #2d3748; }
@@ -293,17 +200,6 @@ function formatTime(ts) {
 }
 .badge-speak { background: #dbeafe; color: #4f9cf9; }
 .badge-think { background: #ede9fe; color: #7c3aed; }
-.badge-vote  { background: #fef3cd; color: #fa8c16; }
-
-/* 主持人决策标签 */
-.decision-action-badge {
-  font-size: 11px;
-  padding: 1px 8px;
-  border-radius: 4px;
-  font-weight: 600;
-}
-.decision-continue { background: #edf7ee; color: #52c41a; }
-.decision-stop { background: #fde8e8; color: #ff4d4f; }
 
 .bubble-round { font-size: 11px; color: #9ca3af; }
 .bubble-time { font-size: 11px; color: #9ca3af; margin-left: auto; }
@@ -314,74 +210,6 @@ function formatTime(ts) {
   color: #374151;
   word-break: break-word;
   padding-left: 36px;
-}
-
-/* 主持人决策内容 */
-.host-decision-body .decision-reason {
-  margin-bottom: 8px;
-}
-.decision-next-speakers {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-top: 6px;
-}
-.next-speakers-label {
-  font-size: 12px;
-  color: #5a6577;
-}
-.speaker-tag {
-  font-size: 11px;
-  padding: 2px 8px;
-  background: #e5e7eb;
-  border-radius: 10px;
-  color: #2563eb;
-}
-
-/* 投票结果内容 */
-.vote-summary-text {
-  margin-bottom: 10px;
-  font-size: 13px;
-  color: #5a6577;
-}
-.vote-bars {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.vote-bar-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.vote-bar-label {
-  font-size: 12px;
-  color: #5a6577;
-  width: 36px;
-  text-align: right;
-  flex-shrink: 0;
-}
-.vote-bar-track {
-  flex: 1;
-  height: 8px;
-  background: #edf0f4;
-  border-radius: 4px;
-  overflow: hidden;
-}
-.vote-bar-fill {
-  height: 100%;
-  border-radius: 4px;
-  transition: width 0.3s ease;
-}
-.vote-fill-adopt, .vote-fill-accept, .vote-fill-approve { background: #52c41a; }
-.vote-fill-pending, .vote-fill-abstain { background: #fa8c16; }
-.vote-fill-reject, .vote-fill-oppose { background: #ff4d4f; }
-.vote-bar-count {
-  font-size: 12px;
-  color: #8896ab;
-  width: 24px;
-  flex-shrink: 0;
 }
 
 .system-content { font-size: 13px; color: #6ab04c; }
@@ -443,6 +271,35 @@ function formatTime(ts) {
   color: #8896ab;
   border-top: 1px solid #edf0f4;
   font-style: italic;
+}
+
+/* 思考气泡折叠 */
+.think-collapse {
+  margin-top: 4px;
+}
+.think-toggle-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  padding: 4px 0;
+  color: #7c3aed;
+  font-size: 13px;
+  user-select: none;
+  list-style: none;
+}
+.think-toggle-summary::-webkit-details-marker {
+  display: none;
+}
+.think-hint {
+  font-style: italic;
+}
+.think-arrow {
+  font-size: 10px;
+  transition: transform 0.2s;
+}
+.think-collapse[open] .think-arrow {
+  transform: rotate(90deg);
 }
 
 /* Markdown内容样式 */

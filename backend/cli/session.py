@@ -7,7 +7,7 @@ from typing import Optional
 from .client import WSClient, RESTClient
 from .commands import CommandDispatcher
 from .event_store import EventStore
-from .models import CLIConfig, CLIMode
+from .models import CLIConfig
 from .renderer import Renderer
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,7 @@ class DebugSession:
         # 2. 连接 WebSocket
         try:
             self.ws_client.on_message(self._handle_event)
+            self.ws_client.on_reconnect(self._on_ws_reconnect)
             await self.ws_client.connect()
         except Exception as e:
             self.renderer.render_error(f"WebSocket 连接失败: {e}")
@@ -120,8 +121,13 @@ class DebugSession:
             self.renderer.render_error("没有正在运行的会话可附加")
             raise RuntimeError("No running session")
 
-        # 如果有预设 topic，直接创建普通会话
+        # 如果有预设 topic，检查是否为 auto 模式
         if self.config.topic:
+            if self.config.auto_mode:
+                # Auto 模式：运行 /auto 命令
+                from cli.commands import cmd_auto
+                await cmd_auto(self, self.config.topic)
+                return
             await self._create_normal_session(
                 self.config.topic,
                 self.config.topic_description or "",
@@ -140,6 +146,33 @@ class DebugSession:
         # 等待用户在交互循环中发出命令或输入主题
         # 不自动创建会话，让 _run_loop 进入后由用户决定
 
+    async def _on_ws_reconnect(self) -> None:
+        """WebSocket 重连后重新同步会话状态"""
+        self.renderer.render_info("WebSocket 已重连，正在同步会话状态...")
+        try:
+            session_info = await self.rest_client.get_session()
+            new_sid = session_info.get("session_id")
+            status = session_info.get("status", "idle")
+
+            if not new_sid or status in ("idle", "done"):
+                if self._session_id:
+                    self.renderer.render_info("后端会话已结束")
+                    self._session_done = True
+                    self._paused_event.set()
+                return
+
+            self._session_id = new_sid
+            waiting = session_info.get("waiting_for_confirmation", False)
+            sorted_topics = session_info.get("sorted_topics", [])
+
+            if waiting and sorted_topics:
+                self._pending_review_topics = sorted_topics
+                self.renderer.render_topics_review(sorted_topics)
+                self.renderer.render_info("请输入 /confirm 确认论点")
+                self._paused_event.set()
+        except Exception as e:
+            logger.warning(f"重连后同步状态失败: {e}")
+
     async def _create_normal_session(self, topic: str, topic_description: str = "", warm_start_anchors: str = "") -> None:
         """创建普通会话（从头开始）"""
         session_config = {
@@ -147,13 +180,14 @@ class DebugSession:
             "topic_description": topic_description,
             "warm_start_anchors": warm_start_anchors,
             "debug_mode": True,
-            "total_rounds": 6,
-            "diverge_rounds": 2,
             "enable_diverge_mode": True,
+            "enable_explicit_cache": self.config.enable_explicit_cache,
         }
         result = await self.rest_client.start_session(session_config)
         self._session_id = result.get("session_id", "")
-        self.renderer.render_session_started(self._session_id, topic)
+        self.renderer.render_session_started(
+            self._session_id, topic, self.config.enable_explicit_cache
+        )
 
     async def _run_loop(self) -> None:
         """主调试循环"""
@@ -171,8 +205,8 @@ class DebugSession:
                 await self._interactive_prompt()
                 if self._quit_requested or self._session_done:
                     return
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"交互式提示处理异常: {e}")
 
         # 运行中的会话：被动监控事件，直到暂停或结束
         status_check_interval = 10  # 每 10 秒检查一次会话状态
@@ -194,8 +228,8 @@ class DebugSession:
                                 self._session_done = True
                                 self.renderer.render_info("会话已结束")
                             break
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.debug(f"轮询会话状态失败: {e}")
                 continue
 
             # 收到暂停事件
@@ -232,6 +266,12 @@ class DebugSession:
                 continue
 
             # 普通输入 = 创建新会话（从头开始）
+            # 如果是 auto 模式，运行 /auto 命令
+            if self.config.auto_mode:
+                from cli.commands import cmd_auto
+                await cmd_auto(self, user_input)
+                continue
+
             # 提示用户输入主题描述（可选）
             self.renderer.render_info("请输入主题描述（可选，直接回车跳过）：")
             try:

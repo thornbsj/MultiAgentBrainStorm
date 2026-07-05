@@ -26,6 +26,15 @@
         <div class="dialog-actions">
           <button class="btn-add" @click="addDimension" :disabled="loading">+ 添加维度</button>
           <button class="btn-reset" @click="handleReset" :disabled="loading">重置为默认</button>
+          <button
+            class="btn-auto-gen"
+            :disabled="loading || genLoading || !topic.trim()"
+            @click="handleAutoGenerate"
+            :title="!topic.trim() ? '需要先输入主题才能自动生成' : '根据主题自动生成评分维度'"
+          >
+            <span v-if="genLoading" class="spinner"></span>
+            {{ genLoading ? '生成中...' : '自动生成' }}
+          </button>
         </div>
       </div>
       <div class="dialog-footer">
@@ -40,9 +49,13 @@
 import { ref, watch } from 'vue'
 import { dimensionApi } from '../api/index.js'
 import { useSessionStore } from '../stores/session.js'
+import { createLogger } from '../utils/logger.js'
+
+const logger = createLogger('DimensionConfig')
 
 const props = defineProps({
-  visible: { type: Boolean, default: false }
+  visible: { type: Boolean, default: false },
+  topic: { type: String, default: '' }
 })
 
 const emit = defineEmits(['close', 'saved'])
@@ -50,6 +63,7 @@ const emit = defineEmits(['close', 'saved'])
 const sessionStore = useSessionStore()
 const editable = ref([])
 const loading = ref(false)
+const genLoading = ref(false)
 
 // 当对话框打开时，从后端加载持久化维度
 watch(() => props.visible, async (newVal) => {
@@ -64,7 +78,7 @@ async function loadDimensions() {
     const resp = await dimensionApi.get()
     editable.value = (resp.data.dimensions || []).map(d => ({ ...d }))
   } catch (e) {
-    console.error('加载维度配置失败:', e)
+    logger.error('加载维度配置失败:', e)
     sessionStore.addBubble({
       type: 'error',
       content: `加载维度配置失败：${e.message || '未知错误'}`,
@@ -112,7 +126,7 @@ async function handleSave() {
     })
     handleClose()
   } catch (e) {
-    console.error('保存维度配置失败:', e)
+    logger.error('保存维度配置失败:', e)
     sessionStore.addBubble({
       type: 'error',
       content: `保存维度配置失败：${e.message || '未知错误'}`,
@@ -135,7 +149,7 @@ async function handleReset() {
       timestamp: new Date().toISOString()
     })
   } catch (e) {
-    console.error('重置维度配置失败:', e)
+    logger.error('重置维度配置失败:', e)
     sessionStore.addBubble({
       type: 'error',
       content: `重置维度配置失败：${e.message || '未知错误'}`,
@@ -143,6 +157,33 @@ async function handleReset() {
     })
   } finally {
     loading.value = false
+  }
+}
+
+async function handleAutoGenerate() {
+  if (!props.topic.trim()) return
+  if (editable.value.length > 0) {
+    if (!confirm('自动生成将替换当前所有维度，是否继续？')) return
+  }
+  genLoading.value = true
+  try {
+    const resp = await dimensionApi.generate(props.topic)
+    const dims = resp.data.dimensions || []
+    editable.value = dims.map(d => ({ ...d }))
+    sessionStore.addBubble({
+      type: 'system',
+      content: `已自动生成 ${dims.length} 个评分维度，请确认后保存`,
+      timestamp: new Date().toISOString()
+    })
+  } catch (e) {
+    const detail = e.response?.data?.detail || e.message || '生成失败'
+    sessionStore.addBubble({
+      type: 'error',
+      content: `自动生成评分维度失败：${detail}`,
+      timestamp: new Date().toISOString()
+    })
+  } finally {
+    genLoading.value = false
   }
 }
 
@@ -155,7 +196,7 @@ function handleClose() {
 .dimension-overlay {
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  z-index: 1010;
   background: rgba(0, 0, 0, 0.35);
   display: flex;
   align-items: center;
@@ -372,6 +413,40 @@ function handleClose() {
 .btn-reset:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+.btn-auto-gen {
+  background: linear-gradient(135deg, #a78bfa, #8b5cf6);
+  color: #ffffff;
+  border: 1px solid #c4b5fd;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 14px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.btn-auto-gen:hover:not(:disabled) {
+  background: linear-gradient(135deg, #c4b5fd, #a78bfa);
+}
+.btn-auto-gen:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(255,255,255,0.3);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: dim-spin 0.6s linear infinite;
+}
+@keyframes dim-spin {
+  to { transform: rotate(360deg); }
 }
 
 .dialog-footer {

@@ -1,6 +1,9 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { configApi } from '../api/index.js'
+import { createLogger } from '../utils/logger'
+
+const logger = createLogger('Graph')
 
 export const useGraphStore = defineStore('graph', () => {
   const nodes = ref([])
@@ -87,7 +90,7 @@ export const useGraphStore = defineStore('graph', () => {
         })
       }
     } catch (err) {
-      console.warn('加载知识图谱失败:', err)
+      logger.warn('加载知识图谱失败:', err)
     }
   }
 

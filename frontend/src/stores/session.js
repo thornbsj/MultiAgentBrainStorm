@@ -1,5 +1,11 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import { useAgentsStore } from './agents.js'
+import { useGraphStore } from './graph.js'
+import { useDebugStore } from './debug.js'
+import { createLogger } from '../utils/logger'
+
+const logger = createLogger('Session')
 
 export const useSessionStore = defineStore('session', () => {
   const status = ref('idle') // idle | running | paused | done
@@ -9,14 +15,12 @@ export const useSessionStore = defineStore('session', () => {
   const topic = ref('')
   const bubbles = ref([])
 
-  // 三阶段流程状态
+  // 两阶段流程状态
   const phase = ref('idle')           // 'idle' | 'divergence' | 'convergence' | 'done'
   const macroIndex = ref(0)           // 当前大回合索引
   const microRound = ref(0)           // 当前小回合数
   const currentTopic = ref('')        // 当前讨论的论点
   const sortedTopics = ref([])        // 论点列表
-  const verdicts = ref([])            // 最终决议列表
-  const hostDecisions = ref([])       // 主持人决策历史
 
   // 论点审查弹窗状态
   const showTopicReview = ref(false)
@@ -43,6 +47,11 @@ export const useSessionStore = defineStore('session', () => {
     eval_traversal_order: 'bottom_up',
     conv_guidance: '',
     eval_dimensions: [],
+    baseline_mode: false,
+    diverge_max_original: 2,
+    diverge_max_derivative: 1,
+    deep_cultivate_max_derivative: 2,
+    deep_cultivate_max_original: 1,
   })
 
   function addBubble(bubble) {
@@ -63,8 +72,6 @@ export const useSessionStore = defineStore('session', () => {
   function setMicroRound(round) { microRound.value = round }
   function setCurrentTopic(t) { currentTopic.value = t }
   function setSortedTopics(topics) { sortedTopics.value = topics }
-  function setVerdicts(v) { verdicts.value = v }
-  function addHostDecision(decision) { hostDecisions.value.push(decision) }
 
   function addTokenStats(usage) {
     if (!usage) return
@@ -91,6 +98,11 @@ export const useSessionStore = defineStore('session', () => {
     if (cfg.eval_traversal_order !== undefined) sessionConfig.value.eval_traversal_order = cfg.eval_traversal_order
     if (cfg.conv_guidance !== undefined) sessionConfig.value.conv_guidance = cfg.conv_guidance
     if (cfg.eval_dimensions !== undefined) sessionConfig.value.eval_dimensions = cfg.eval_dimensions
+    if (cfg.baseline_mode !== undefined) sessionConfig.value.baseline_mode = cfg.baseline_mode
+    if (cfg.diverge_max_original !== undefined) sessionConfig.value.diverge_max_original = cfg.diverge_max_original
+    if (cfg.diverge_max_derivative !== undefined) sessionConfig.value.diverge_max_derivative = cfg.diverge_max_derivative
+    if (cfg.deep_cultivate_max_derivative !== undefined) sessionConfig.value.deep_cultivate_max_derivative = cfg.deep_cultivate_max_derivative
+    if (cfg.deep_cultivate_max_original !== undefined) sessionConfig.value.deep_cultivate_max_original = cfg.deep_cultivate_max_original
   }
 
   /**
@@ -98,17 +110,17 @@ export const useSessionStore = defineStore('session', () => {
    * 用于页面加载、WebSocket 重连后恢复状态
    */
   async function syncSessionState(sessionApi) {
-    console.log('[Session] syncSessionState called')
+    logger.debug('syncSessionState called')
     try {
       const resp = await sessionApi.getStatus()
       const state = resp.data
-      console.log('[Session] syncSessionState received state:', state ? JSON.parse(JSON.stringify(state)) : 'undefined')
-      console.log('[Session] backend config:', state?.config ? JSON.parse(JSON.stringify(state.config)) : 'undefined / null')
+      logger.debug('syncSessionState received state:', state ? JSON.parse(JSON.stringify(state)) : 'undefined')
+      logger.debug('backend config:', state?.config ? JSON.parse(JSON.stringify(state.config)) : 'undefined / null')
       if (!state || !state.session_id) {
         // 后端无活跃会话
         // 如果前端有 sessionId 但后端没有，说明后端已重置，前端也应重置
         if (sessionId.value) {
-          console.log('[Session] backend has no session, resetting frontend')
+          logger.debug('backend has no session, resetting frontend')
           reset()
         }
         return { synced: false, reason: 'no_active_session' }
@@ -132,9 +144,6 @@ export const useSessionStore = defineStore('session', () => {
       if (state.sorted_topics) {
         sortedTopics.value = state.sorted_topics
       }
-      if (state.final_verdicts) {
-        verdicts.value = state.final_verdicts
-      }
 
       // 如果后端正在等待用户确认论点，自动显示审查对话框
       if (state.waiting_for_confirmation && state.sorted_topics) {
@@ -144,7 +153,7 @@ export const useSessionStore = defineStore('session', () => {
 
       // 从 config 中提取 topic 和完整配置
       const cfg = state.config || {}
-      console.log('[Session] syncSessionState config from backend:', JSON.parse(JSON.stringify(cfg)))
+      logger.debug('syncSessionState config from backend:', JSON.parse(JSON.stringify(cfg)))
       if (cfg.topic) {
         topic.value = cfg.topic
       }
@@ -153,9 +162,39 @@ export const useSessionStore = defineStore('session', () => {
         setSessionConfig(cfg)
       }
 
+      // 会话运行时，拉取实际参与的 Agent 列表并更新 agentsStore
+      if (state.status === 'running' || state.status === 'paused') {
+        try {
+          const agentsResp = await sessionApi.getAgents()
+          const agentsData = agentsResp.data || {}
+          const agentsStore = useAgentsStore()
+          agentsStore.setSessionAgents(
+            agentsData.divergence || [],
+            agentsData.convergence || []
+          )
+        } catch (agentsErr) {
+          logger.error('拉取会话 Agent 列表失败:', agentsErr)
+        }
+
+        // 重新加载知识图谱，防止重连后图谱面板为空或过期
+        const graphStore = useGraphStore()
+        await graphStore.loadGraph()
+      }
+
+      // 恢复调试暂停状态（debug_step_waiting 由后端 get_session_state 提供）
+      const debugStore = useDebugStore()
+      if (state.debug_step_waiting && state.status === 'running') {
+        debugStore.setWaiting(true, '', state.phase || '')
+      } else if (!state.debug_step_waiting) {
+        debugStore.setWaiting(false, '', '')
+      }
+
+      // 从后端恢复当前会话的 LLM 调用历史，防止 WebSocket 断连后调试页面数据丢失
+      await debugStore.restoreLlmCallsFromApi(sessionApi)
+
       return { synced: true, state }
     } catch (e) {
-      console.error('[Session] 同步会话状态失败:', e)
+      logger.error('同步会话状态失败:', e)
       return { synced: false, reason: 'api_error', error: e }
     }
   }
@@ -171,8 +210,6 @@ export const useSessionStore = defineStore('session', () => {
     microRound.value = 0
     currentTopic.value = ''
     sortedTopics.value = []
-    verdicts.value = []
-    hostDecisions.value = []
     showTopicReview.value = false
     reviewTopics.value = []
     tokenStats.value = {
@@ -192,15 +229,23 @@ export const useSessionStore = defineStore('session', () => {
       eval_traversal_order: 'bottom_up',
       conv_guidance: '',
       eval_dimensions: [],
+      baseline_mode: false,
+      diverge_max_original: 2,
+      diverge_max_derivative: 1,
+      deep_cultivate_max_derivative: 2,
+      deep_cultivate_max_original: 1,
     }
+    // 会话结束，恢复全量 Agent 列表
+    const agentsStore = useAgentsStore()
+    agentsStore.restoreFromConfig()
   }
 
   return {
     status, sessionId, currentRound, currentMode, topic, bubbles,
-    phase, macroIndex, microRound, currentTopic, sortedTopics, verdicts, hostDecisions,
+    phase, macroIndex, microRound, currentTopic, sortedTopics,
     showTopicReview, reviewTopics, tokenStats, sessionConfig,
     addBubble, setStatus, setRound, setMode, setSessionId, setTopic,
-    setPhase, setMacroIndex, setMicroRound, setCurrentTopic, setSortedTopics, setVerdicts, addHostDecision, addTokenStats, setSessionConfig,
+    setPhase, setMacroIndex, setMicroRound, setCurrentTopic, setSortedTopics, addTokenStats, setSessionConfig,
     syncSessionState,
     reset
   }

@@ -4,64 +4,7 @@
       <h3 class="review-title">发散轮论点审查</h3>
       <p class="review-hint">请审查以下论点，可编辑标题、删除或调整顺序，确认后将进入标准讨论轮</p>
 
-      <div class="topics-list">
-        <div
-          v-for="(topic, index) in editableTopics"
-          :key="topic.id"
-          class="topic-item"
-          :class="{ 'topic-item--dragging': dragIndex === index }"
-          draggable="true"
-          @dragstart="onDragStart(index, $event)"
-          @dragover.prevent="onDragOver(index)"
-          @dragend="onDragEnd"
-        >
-          <span class="topic-index">{{ index + 1 }}</span>
-
-          <div class="topic-content">
-            <template v-if="editingIndex === index">
-              <input
-                ref="editInput"
-                v-model="editableTopics[index].label"
-                class="topic-edit-input"
-                @blur="editingIndex = -1"
-                @keydown.enter="editingIndex = -1"
-                @keydown.esc="editingIndex = -1"
-              />
-            </template>
-            <template v-else>
-              <span class="topic-label" @click="startEdit(index)">{{ topic.label }}</span>
-            </template>
-            <span v-if="topic.description" class="topic-desc">{{ topic.description }}</span>
-            <span v-if="topic.source_agents && topic.source_agents.length" class="topic-agents">
-              来源：{{ topic.source_agents.join(', ') }}
-            </span>
-          </div>
-
-          <div class="topic-actions">
-            <button
-              class="action-btn"
-              :disabled="index === 0"
-              title="上移"
-              @click="moveUp(index)"
-            >↑</button>
-            <button
-              class="action-btn"
-              :disabled="index === editableTopics.length - 1"
-              title="下移"
-              @click="moveDown(index)"
-            >↓</button>
-            <button
-              class="action-btn action-btn--delete"
-              title="删除"
-              @click="removeTopic(index)"
-            >✕</button>
-          </div>
-        </div>
-
-        <div v-if="editableTopics.length === 0" class="topics-empty">
-          暂无论点
-        </div>
-      </div>
+      <TopicList v-model="editableTopics" />
 
       <div class="guidance-section">
         <label class="guidance-label" for="conv-guidance">
@@ -95,9 +38,14 @@
 </template>
 
 <script setup>
-import { ref, watch, nextTick } from 'vue'
+import { ref, watch } from 'vue'
 import { useSessionStore } from '../stores/session.js'
+import { useAgentsStore } from '../stores/agents.js'
 import { sessionApi } from '../api/index.js'
+import { createLogger } from '../utils/logger.js'
+import TopicList from './TopicList.vue'
+
+const logger = createLogger('TopicReview')
 
 const props = defineProps({
   visible: Boolean,
@@ -110,11 +58,9 @@ const props = defineProps({
 const emit = defineEmits(['confirmed'])
 
 const sessionStore = useSessionStore()
+const agentsStore = useAgentsStore()
 const editableTopics = ref([])
-const editingIndex = ref(-1)
 const loading = ref(false)
-const dragIndex = ref(-1)
-const editInput = ref(null)
 const convGuidance = ref('')
 
 // 当对话框打开时，重置指导语和论点列表
@@ -136,49 +82,31 @@ watch(
   { immediate: true, deep: true }
 )
 
-function startEdit(index) {
-  editingIndex.value = index
-  nextTick(() => {
-    const inputs = editInput.value
-    if (inputs) {
-      const el = Array.isArray(inputs) ? inputs[0] : inputs
-      el && el.focus()
+/**
+ * 校验标准轮 Agent 的 eval_dimension_keys 是否与当前评价维度匹配
+ */
+function validateAgentDimensions() {
+  const result = { ok: true, warnings: [], errors: [] }
+  const evalDims = sessionStore.sessionConfig?.eval_dimensions || []
+  const currentDimKeys = new Set(evalDims.map(d => d.key))
+  if (currentDimKeys.size === 0) return result
+
+  const convAgents = agentsStore.agentsConv || []
+  for (const agent of convAgents) {
+    const agentKeys = agent.eval_dimension_keys || []
+    if (agentKeys.length === 0) continue
+
+    const invalidKeys = agentKeys.filter(k => !currentDimKeys.has(k))
+    const validKeys = agentKeys.filter(k => currentDimKeys.has(k))
+
+    if (validKeys.length === 0) {
+      result.errors.push(`Agent「${agent.name}」配置的评价维度(${agentKeys.join(', ')})在当前评分维度中均不存在，请调整配置`)
+      result.ok = false
+    } else if (invalidKeys.length > 0) {
+      result.warnings.push(`Agent「${agent.name}」配置了当前评价维度以外的维度: ${invalidKeys.join(', ')}，这些维度将被忽略`)
     }
-  })
-}
-
-function moveUp(index) {
-  if (index <= 0) return
-  const arr = editableTopics.value
-  ;[arr[index - 1], arr[index]] = [arr[index], arr[index - 1]]
-}
-
-function moveDown(index) {
-  const arr = editableTopics.value
-  if (index >= arr.length - 1) return
-  ;[arr[index], arr[index + 1]] = [arr[index + 1], arr[index]]
-}
-
-function removeTopic(index) {
-  editableTopics.value.splice(index, 1)
-}
-
-// 拖拽排序
-function onDragStart(index, event) {
-  dragIndex.value = index
-  event.dataTransfer.effectAllowed = 'move'
-}
-
-function onDragOver(index) {
-  if (dragIndex.value === -1 || dragIndex.value === index) return
-  const arr = editableTopics.value
-  const dragged = arr.splice(dragIndex.value, 1)[0]
-  arr.splice(index, 0, dragged)
-  dragIndex.value = index
-}
-
-function onDragEnd() {
-  dragIndex.value = -1
+  }
+  return result
 }
 
 async function handleConfirm() {
@@ -191,12 +119,24 @@ async function handleConfirm() {
     })
     return
   }
+
+  // 校验标准轮 Agent 的维度配置
+  const validation = validateAgentDimensions()
+  if (!validation.ok) {
+    alert('标准轮 Agent 维度配置错误：\n\n' + validation.errors.join('\n'))
+    return
+  }
+  if (validation.warnings.length > 0) {
+    const proceed = confirm('标准轮 Agent 维度配置警告：\n\n' + validation.warnings.join('\n') + '\n\n是否继续？')
+    if (!proceed) return
+  }
+
   loading.value = true
   try {
     await sessionApi.confirmTopics(sessionStore.sessionId, editableTopics.value, convGuidance.value)
     emit('confirmed')
   } catch (e) {
-    console.error('Confirm topics failed:', e)
+    logger.error('Confirm topics failed:', e)
     const status = e?.response?.status
     const detail = e?.response?.data?.detail || ''
     if (status === 400 && detail.includes('没有等待确认')) {
@@ -255,140 +195,6 @@ async function handleConfirm() {
   color: #8896ab;
   padding: 8px 24px 16px;
   line-height: 1.5;
-}
-
-.topics-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 0 24px;
-  margin-bottom: 16px;
-  max-height: 50vh;
-}
-
-.topic-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  margin-bottom: 6px;
-  background: #edf0f4;
-  cursor: grab;
-  transition: all 0.15s;
-}
-.topic-item:hover {
-  background: #e5e7eb;
-  border-color: #e2e6ec;
-}
-.topic-item--dragging {
-  opacity: 0.5;
-  border-color: #4f9cf9;
-}
-
-.topic-index {
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #e2e6ec;
-  border-radius: 50%;
-  font-size: 12px;
-  font-weight: 600;
-  color: #5a6577;
-  margin-top: 2px;
-}
-
-.topic-content {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.topic-label {
-  font-size: 14px;
-  color: #1a202c;
-  cursor: text;
-  padding: 2px 4px;
-  border-radius: 4px;
-  transition: background 0.15s;
-  word-break: break-word;
-}
-.topic-label:hover {
-  background: #dde1e8;
-}
-
-.topic-edit-input {
-  width: 100%;
-  background: #ffffff;
-  border: 1px solid #4f9cf9;
-  border-radius: 4px;
-  padding: 4px 8px;
-  color: #1a202c;
-  font-size: 14px;
-  outline: none;
-}
-
-.topic-desc {
-  font-size: 12px;
-  color: #8896ab;
-  line-height: 1.4;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.topic-agents {
-  font-size: 11px;
-  color: #c9cdd6;
-}
-
-.topic-actions {
-  display: flex;
-  gap: 4px;
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.action-btn {
-  width: 26px;
-  height: 26px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 1px solid #e2e6ec;
-  border-radius: 4px;
-  color: #8896ab;
-  font-size: 13px;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.action-btn:hover:not(:disabled) {
-  background: #dde1e8;
-  color: #1a202c;
-  border-color: #c9cdd6;
-}
-.action-btn:disabled {
-  opacity: 0.3;
-  cursor: not-allowed;
-}
-.action-btn--delete:hover:not(:disabled) {
-  background: rgba(255, 77, 79, 0.15);
-  color: #ff4d4f;
-  border-color: rgba(255, 77, 79, 0.3);
-}
-
-.topics-empty {
-  text-align: center;
-  color: #c9cdd6;
-  font-size: 14px;
-  padding: 32px 0;
 }
 
 .guidance-section {

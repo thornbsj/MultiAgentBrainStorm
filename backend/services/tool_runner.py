@@ -1,15 +1,15 @@
 """通用的 LLM Function Calling 执行器
 
-处理 LLM tool call 的循环、重试、失败降级逻辑。
+处理 LLM tool call 的循环、失败降级逻辑。
 所有需要 Function Calling 的模块都应使用此类，而不是手动编写 tool loop。
 
 核心行为：
 1. LLM 返回 tool_calls → 执行工具 → 结果返回给 LLM → 循环
-2. 单个工具调用失败时重试 max_tool_retries 次
-3. 如果连续 max_tool_retries 次循环中所有 tool_call 都失败：
-   - 用原始 messages 重新调用 LLM，但不传 tools（强制纯文本回复）
-   - 最终返回的 messages 历史中不包含任何 tool 错误信息
-4. 如果 LLM 返回纯文本（无 tool_calls），直接返回
+2. 单个工具调用失败时（异常或软错误），立即将错误信息反馈给 AI
+3. AI 在下一轮循环中看到错误并修正参数重新调用（reflective retry）
+4. 如果连续 max_tool_retries 次循环中所有 tool_call 都失败：
+   - 用当前消息历史（含错误上下文）重新调用 LLM，但不传 tools（强制纯文本回复）
+5. 如果 LLM 返回纯文本（无 tool_calls），直接返回
 """
 
 import asyncio
@@ -31,7 +31,7 @@ ToolExecutor = Union[
 
 
 class ToolCallRunner:
-    """通用的工具调用执行器，处理 LLM tool call 的循环、重试、失败降级"""
+    """通用的工具调用执行器，处理 LLM tool call 的循环、reflective retry、失败降级"""
 
     def __init__(
         self,
@@ -43,7 +43,8 @@ class ToolCallRunner:
         Args:
             llm_service: 具有 _call_api(messages, params, caller, tools) 方法的 LLM 服务
             max_loops: tool call 循环的最大迭代次数（防止无限循环）
-            max_tool_retries: 连续失败循环次数上限，达到后降级为无工具纯文本对话
+            max_tool_retries: 连续失败循环次数上限，达到后降级为无工具纯文本对话。
+                              AI 在每轮失败后都能看到错误并修正参数（reflective retry）。
         """
         self.llm_service = llm_service
         self.max_loops = max_loops
@@ -98,14 +99,13 @@ class ToolCallRunner:
 
         Returns:
             (content, messages) — 最终回复内容和完整消息历史。
-            如果触发了无工具降级，messages 为原始消息的副本（不含 tool 错误信息）。
+            如果触发了无工具降级，messages 包含完整的工具调用和错误历史。
         """
-        original_messages = [dict(m) for m in messages]
         current_messages = list(messages)
         loop_count = 0
         consecutive_fail_loops = 0  # 连续全部失败的循环计数
+        content = ""
 
-        # 首次调用时，system 已通过 initial_system_messages 传入，这里不再处理
         while loop_count < self.max_loops:
             loop_count += 1
             content, tool_calls = await self.llm_service._call_api(
@@ -116,48 +116,90 @@ class ToolCallRunner:
             )
 
             if not tool_calls:
-                # LLM 返回纯文本，直接返回
                 return content, current_messages
 
-            # 构造 assistant 消息（携带 tool_calls）
             assistant_msg = {"role": "assistant", "content": content}
             assistant_msg["tool_calls"] = tool_calls
             current_messages.append(assistant_msg)
 
-            # 并行执行所有 tool_calls
             tool_results, all_failed = await self._execute_all_tools(
                 tool_calls, tool_executor, caller
             )
 
             if all_failed:
                 consecutive_fail_loops += 1
-                if consecutive_fail_loops >= self.max_tool_retries:
-                    # 连续失败达到上限 → 降级为无工具纯文本对话
-                    logger.warning(
-                        f"ToolCallRunner [{caller}] {consecutive_fail_loops} consecutive "
-                        f"loops all failed, falling back to no-tools response"
-                    )
-                    fallback_content, _ = await self.llm_service._call_api(
-                        original_messages,
-                        params,
-                        caller=f"{caller}:fallback_no_tools",
-                        tools=None,  # 不传 tools，强制纯文本回复
-                    )
-                    return fallback_content, list(original_messages)
+                fallback = await self._try_failure_fallback(
+                    consecutive_fail_loops, current_messages, params, caller,
+                )
+                if fallback is not None:
+                    return fallback, current_messages
             else:
-                # 至少有一个工具调用成功，重置计数器
                 consecutive_fail_loops = 0
 
             for result_msg in tool_results:
                 current_messages.append(result_msg)
 
-            # 注入系统提示词（不含 skills），防止上下文漂移
-            if system_prompt_after_tools:
-                current_messages.append({"role": "system", "content": system_prompt_after_tools})
+            self._inject_guidance_messages(
+                current_messages, tool_results, system_prompt_after_tools,
+            )
 
-        # 达到最大循环次数，返回最后一次 content
         logger.warning(f"ToolCallRunner [{caller}] reached max_loops={self.max_loops}")
         return content, current_messages
+
+    async def _try_failure_fallback(
+        self,
+        consecutive_fail_loops: int,
+        current_messages: List[dict],
+        params: LLMParams,
+        caller: str,
+    ) -> Optional[str]:
+        """If consecutive failures reach the limit, call LLM without tools as fallback.
+
+        Returns the fallback content string if triggered, or None if not yet at the limit.
+        """
+        if consecutive_fail_loops < self.max_tool_retries:
+            return None
+        logger.warning(
+            f"ToolCallRunner [{caller}] {consecutive_fail_loops} consecutive "
+            f"loops all failed, falling back to no-tools response "
+            f"(preserving error context)"
+        )
+        fallback_content, _ = await self.llm_service._call_api(
+            current_messages,
+            params,
+            caller=f"{caller}:fallback_no_tools",
+            tools=None,
+        )
+        return fallback_content
+
+    def _inject_guidance_messages(
+        self,
+        current_messages: List[dict],
+        tool_results: List[dict],
+        system_prompt_after_tools: Optional[str],
+    ) -> None:
+        """Append error-guidance and system-prompt messages to the conversation history."""
+        failed_tools = [
+            r for r in tool_results
+            if self._is_error_result(r.get("content", ""))
+        ]
+        if failed_tools:
+            guidance_parts = []
+            for ft in failed_tools:
+                error_summary = self._extract_error_summary(ft.get("content", ""))
+                guidance_parts.append(
+                    prompt_config.TOOL_ERROR_GUIDANCE.format(
+                        tool_name=ft.get("name", "unknown"),
+                        error_summary=error_summary,
+                    )
+                )
+            current_messages.append({
+                "role": "system",
+                "content": "\n".join(guidance_parts),
+            })
+
+        if system_prompt_after_tools:
+            current_messages.append({"role": "system", "content": system_prompt_after_tools})
 
     async def _execute_all_tools(
         self,
@@ -166,15 +208,16 @@ class ToolCallRunner:
         caller: str,
     ) -> Tuple[List[dict], bool]:
         """
-        并行执行所有 tool_calls。
+        并行执行所有 tool_calls（不盲目重试，失败立即返回错误信息给 AI）。
 
         Returns:
             (tool_results, all_failed) — 工具结果列表 + 是否全部失败
+            失败包括：异常导致的硬错误 + 工具返回 status:error 的软错误
         """
         tool_tasks = []
         for tc in tool_calls:
             tool_tasks.append(
-                self._execute_single_tool_with_retry(tc, tool_executor, caller)
+                self._execute_single_tool(tc, tool_executor, caller)
             )
         tool_results = await asyncio.gather(*tool_tasks)
 
@@ -183,56 +226,86 @@ class ToolCallRunner:
         )
         return list(tool_results), all_failed
 
-    async def _execute_single_tool_with_retry(
+    async def _execute_single_tool(
         self,
         tool_call: dict,
         tool_executor: ToolExecutor,
         caller: str,
     ) -> dict:
-        """执行单个 tool call，带重试，返回 tool 消息字典。"""
+        """执行单个 tool call，不盲目重试，失败立即返回错误信息供 AI 修正。"""
         tool_name = tool_call["function"]["name"]
         call_id = tool_call["id"]
         args_str = tool_call["function"]["arguments"]
-        last_error = ""
 
         is_async = inspect.iscoroutinefunction(tool_executor)
 
-        for attempt in range(1, self.max_tool_retries + 1):
-            try:
-                args = json.loads(args_str) if isinstance(args_str, str) else args_str
-                if is_async:
-                    result = await tool_executor(tool_name, args)
-                else:
-                    result = tool_executor(tool_name, args)
-                return {
-                    "role": "tool",
-                    "content": result,
-                    "tool_call_id": call_id,
-                    "name": tool_name,
-                }
-            except Exception as e:
-                last_error = str(e)
-                logger.warning(
-                    f"Tool call FAILED [{caller}] tool={tool_name} "
-                    f"attempt={attempt}/{self.max_tool_retries} error={last_error}"
-                )
-                if attempt < self.max_tool_retries:
-                    await asyncio.sleep(0.5 * attempt)
-
-        # 所有重试失败，返回格式化的错误信息作为 tool 结果
-        error_result = prompt_config.TOOL_ERROR_FAILED.format(
-            tool_name=tool_name,
-            max_retries=self.max_tool_retries,
-            last_error=last_error,
-        )
-        return {
-            "role": "tool",
-            "content": error_result,
-            "tool_call_id": call_id,
-            "name": tool_name,
-        }
+        try:
+            args = json.loads(args_str) if isinstance(args_str, str) else args_str
+            if is_async:
+                result = await tool_executor(tool_name, args)
+            else:
+                result = tool_executor(tool_name, args)
+            return {
+                "role": "tool",
+                "content": result,
+                "tool_call_id": call_id,
+                "name": tool_name,
+            }
+        except Exception as e:
+            error_msg = str(e)
+            logger.warning(
+                f"Tool call FAILED [{caller}] tool={tool_name} error={error_msg}"
+            )
+            error_result = prompt_config.TOOL_ERROR_FAILED.format(
+                tool_name=tool_name, last_error=error_msg,
+            )
+            return {
+                "role": "tool",
+                "content": error_result,
+                "tool_call_id": call_id,
+                "name": tool_name,
+            }
 
     @staticmethod
     def _is_error_result(content: str) -> bool:
-        """判断工具返回内容是否为错误信息"""
-        return content.startswith("[Tool Error]") or content.startswith("[Error]")
+        """判断工具返回内容是否为错误信息（硬错误或软错误）"""
+        if content.startswith("[Tool Error]") or content.startswith("[Error]"):
+            return True
+        # 软错误：工具返回 {"status": "error", ...} 的 JSON
+        stripped = content.strip()
+        if stripped.startswith("{") and '"status"' in stripped[:50]:
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict) and parsed.get("status") == "error":
+                    return True
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return False
+
+    @staticmethod
+    def _is_soft_error(content: str) -> bool:
+        """判断工具返回内容是否为软错误（JSON 格式的 status:error）"""
+        stripped = content.strip()
+        if not stripped.startswith("{"):
+            return False
+        try:
+            parsed = json.loads(stripped)
+            return isinstance(parsed, dict) and parsed.get("status") == "error"
+        except (json.JSONDecodeError, ValueError):
+            return False
+
+    @staticmethod
+    def _extract_error_summary(content: str, max_len: int = 200) -> str:
+        """从工具返回内容中提取错误摘要，用于注入引导消息"""
+        stripped = content.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    msg = parsed.get("message", "")
+                    if msg:
+                        return msg[:max_len]
+            except (json.JSONDecodeError, ValueError):
+                pass
+        # 硬错误：截断返回
+        return content[:max_len]

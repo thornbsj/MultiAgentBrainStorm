@@ -20,9 +20,12 @@ class AgentMeta(BaseModel):
     personality: str
     avatar_url: str = ""
     llm_params: LLMParams = Field(default_factory=LLMParams)
-    # 是否拥有“赦免权”：为 True 时，主持人需特别注重该 Agent 天马行空的想法，
+    # 是否拥有"赦免权"：为 True 时，主持人需特别注重该 Agent 天马行空的想法，
     # 即使荒谬也尽量通过 add_node 收录入知识图谱。
     jump_thinking: bool = Field(default=False, alias="JumpThinking")
+    # 该 Agent 在标准轮中负责评分的维度 key 列表。
+    # 为空时表示使用全部维度（向后兼容）。
+    eval_dimension_keys: List[str] = Field(default_factory=list)
 
 
 class AgentState(BaseModel):
@@ -36,6 +39,7 @@ class AgentState(BaseModel):
     agent_dir: str = ""
     skills_manifest: str = ""
     skills_text: str = ""
+    personal_content: str = ""
     llm_params: LLMParams = Field(default_factory=LLMParams)
     working_memory: List[str] = Field(default_factory=list)
     personal_cache: List[str] = Field(default_factory=list)
@@ -43,9 +47,11 @@ class AgentState(BaseModel):
     status: Literal["idle", "speaking", "thinking", "voting"] = "idle"
     # 赦免权标识，从 AgentMeta 透传
     jump_thinking: bool = Field(default=False, alias="JumpThinking")
+    # 该 Agent 在标准轮中负责评分的维度 key 列表，从 AgentMeta 透传
+    eval_dimension_keys: List[str] = Field(default_factory=list)
 
     @classmethod
-    def from_meta(cls, meta: AgentMeta, agent_dir: str = "", skills_manifest: str = "", skills_text: str = "") -> "AgentState":
+    def from_meta(cls, meta: AgentMeta, agent_dir: str = "", skills_manifest: str = "", skills_text: str = "", personal_content: str = "") -> "AgentState":
         return cls(
             id=meta.id,
             name=meta.name,
@@ -54,6 +60,8 @@ class AgentState(BaseModel):
             agent_dir=agent_dir,
             skills_manifest=skills_manifest,
             skills_text=skills_text,
+            personal_content=personal_content,
             llm_params=meta.llm_params,
             jump_thinking=meta.jump_thinking,
+            eval_dimension_keys=meta.eval_dimension_keys,
         )

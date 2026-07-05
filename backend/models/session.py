@@ -45,13 +45,19 @@ class SessionConfig(BaseModel):
     topic_description: str = ""  # 主题详细描述/补充定义/对Agent的额外要求
     warm_start_anchors: str = ""  # 热启动思维锚点：冷启动时作为基准样例（不进入知识图谱）
     conv_guidance: str = ""  # 标准轮大方向指导语（可选），在标准轮开始前输入给 Agent 作为额外指引
-    total_rounds: int = Field(default=6, ge=1, le=20)
-    diverge_rounds: int = Field(default=2, ge=0, le=5)
     enable_diverge_mode: bool = True
+    baseline_mode: bool = Field(default=False, description="Single agent baseline mode")
     working_memory_window: int = Field(default=3, ge=1, le=10)
     conclusion_similarity_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
     max_div_rounds: int = 3                    # 发散轮最大轮次
     max_raw_ideas: int = 50                    # 发散轮最大论点数
+
+    # 发散轮策略观点数量配置（0=不允许该类观点，同一策略下两类不能同时为0）
+    diverge_max_original: int = Field(default=2, ge=0)       # 发散策略：每个Agent最多输出的原创观点数
+    diverge_max_derivative: int = Field(default=1, ge=0)     # 发散策略：每个Agent最多输出的衍生观点数
+    deep_cultivate_max_derivative: int = Field(default=2, ge=0)  # 垂直深耕策略：每个Agent最多输出的衍生观点数
+    deep_cultivate_max_original: int = Field(default=1, ge=0)    # 垂直深耕策略：每个Agent最多输出的原创观点数
+
     debug_mode: bool = False                   # 调试模式：启用后每轮结束暂停等待用户点击下一步
     eval_feasibility_threshold: float = Field(default=0.5, ge=0.0, le=1.0)  # 节点评估可行性阈值
     eval_strategy: str = "top_down"            # 节点评估策略: "top_down" | "bottom_up"
@@ -66,6 +72,9 @@ class SessionConfig(BaseModel):
     eval_dedup_vote_threshold: float = Field(default=0.5, ge=0.0, le=1.0)  # 去重投票阈值
     eval_dimensions: list[EvalDimension] = Field(default_factory=_default_eval_dimensions)  # 评价维度配置
     eval_t_overall: float = Field(default=3.0, ge=1.0, le=5.0)  # 总平均分最低要求
+
+    # 显式缓存（DashScope Context Cache）
+    enable_explicit_cache: bool = True  # 默认开启，通过 cache_control 标记缓存稳定前缀，降低 Token 成本
 
 
 class NodeEvalVote(BaseModel):
@@ -84,6 +93,7 @@ class Speech(BaseModel):
     content: str
     round: int
     timestamp: str
+    viewpoints: List[dict] = []
 
 
 class Thought(BaseModel):
@@ -114,29 +124,3 @@ class Vote(BaseModel):
     conclusion_text: Optional[str] = None  # None表示弃权
     round: int
     timestamp: str
-
-
-class HostDecision(BaseModel):
-    """AI主持人决策"""
-    action: str  # "continue" 或 "stop"
-    reason: str
-    continue_agents: List[str] = []  # 建议下一轮优先发言的Agent ID
-
-
-class VerdictVote(BaseModel):
-    """裁决投票"""
-    agent_id: str
-    agent_name: str
-    topic_id: str
-    vote: str  # "adopt", "pending", "reject"
-    reason: str = ""
-    timestamp: str = ""
-
-
-class FinalVerdict(BaseModel):
-    """最终决议"""
-    topic_id: str
-    label: str
-    status: str  # "adopted", "pending", "rejected"
-    support_ratio: float  # 支持率
-    votes_detail: Dict[str, int] = {}  # {"adopt": N, "pending": N, "reject": N}

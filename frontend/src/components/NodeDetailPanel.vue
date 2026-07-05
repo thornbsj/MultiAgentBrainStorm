@@ -66,44 +66,7 @@
         </div>
 
         <!-- 评估分数 -->
-        <div class="info-section" v-if="node.eval_scores && Object.keys(node.eval_scores).length > 0">
-          <div class="section-label">评估分数</div>
-          
-          <div v-if="node.eval_scores.overall !== undefined" class="info-row">
-            <span class="info-label">总体评分</span>
-            <span class="info-value score-highlight">{{ node.eval_scores.overall }}</span>
-          </div>
-
-          <div v-if="node.eval_scores.dimension_averages" class="dimension-scores">
-            <div 
-              v-for="(score, dimension) in node.eval_scores.dimension_averages" 
-              :key="dimension"
-              class="info-row"
-            >
-              <span class="info-label">{{ dimensionLabel(dimension) }}</span>
-              <span class="info-value score">{{ score }}</span>
-            </div>
-          </div>
-
-          <!-- 每个Agent的评分 -->
-          <div v-if="node.eval_scores.per_agent" class="per-agent-section">
-            <div class="subsection-label">各Agent评分</div>
-            <div v-for="(agentScores, agentId) in node.eval_scores.per_agent" :key="agentId" class="agent-scores">
-              <div class="agent-label">{{ agentId }}</div>
-              <div 
-                v-for="(scoreData, dimension) in agentScores" 
-                :key="dimension"
-                class="agent-score-row"
-              >
-                <span class="agent-score-dimension">{{ dimensionLabel(dimension) }}</span>
-                <span class="agent-score-value">{{ scoreData.score }}</span>
-                <span v-if="scoreData.comment" class="agent-score-comment" :title="scoreData.comment">
-                  {{ scoreData.comment }}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
+        <NodeEvalScores :eval-scores="node.eval_scores" />
 
         <!-- 评估状态 -->
         <div class="info-section" v-if="node.eval_status">
@@ -138,27 +101,8 @@
         </div>
 
         <!-- 引用信息 -->
-        <div class="info-section" v-if="node.raw_quotes && node.raw_quotes.length > 0">
-          <div class="section-label">原始引用 ({{ node.raw_quotes.length }})</div>
-          <div v-for="(quote, index) in node.raw_quotes" :key="index" class="quote-item">
-            <div class="quote-header">
-              <span class="quote-agent">{{ quote.agent_id }}</span>
-              <span class="quote-turn" v-if="quote.turn_id">{{ quote.turn_id }}</span>
-            </div>
-            <div class="quote-content">{{ quote.quote }}</div>
-          </div>
-        </div>
-
-        <div class="info-section" v-if="node.host_quotes && node.host_quotes.length > 0">
-          <div class="section-label">主持人引用 ({{ node.host_quotes.length }})</div>
-          <div v-for="(quote, index) in node.host_quotes" :key="index" class="quote-item">
-            <div class="quote-header">
-              <span class="quote-agent">{{ quote.agent_id }}</span>
-              <span class="quote-turn" v-if="quote.turn_id">{{ quote.turn_id }}</span>
-            </div>
-            <div class="quote-content">{{ quote.quote }}</div>
-          </div>
-        </div>
+        <QuoteList title="原始引用" :quotes="node.raw_quotes" />
+        <QuoteList title="主持人引用" :quotes="node.host_quotes" />
 
         <!-- 其他属性 -->
         <div class="info-section" v-if="node.semantic_hash">
@@ -204,6 +148,9 @@
 </template>
 
 <script setup>
+import NodeEvalScores from './NodeEvalScores.vue'
+import QuoteList from './QuoteList.vue'
+
 const props = defineProps({
   node: {
     type: Object,
@@ -215,16 +162,6 @@ defineEmits(['close'])
 
 function typeLabel(type) {
   return { topic: '主题', subtopic: '子主题', conclusion: '结论' }[type] || type
-}
-
-function dimensionLabel(dimension) {
-  const labels = {
-    novelty: '新颖性',
-    impact: '影响力',
-    feasibility: '可行性',
-    reuse: '复用性'
-  }
-  return labels[dimension] || dimension
 }
 
 function formatTime(timestamp) {
@@ -355,17 +292,6 @@ function formatTime(timestamp) {
   color: #fa8c16;
 }
 
-.info-value.score {
-  font-weight: 600;
-  color: #52c41a;
-}
-
-.info-value.score-highlight {
-  font-size: 18px;
-  font-weight: 700;
-  color: #4f9cf9;
-}
-
 .hash-value {
   font-size: 10px;
   word-break: break-all;
@@ -433,93 +359,6 @@ function formatTime(timestamp) {
 
 .relation-id {
   color: #5a6577;
-}
-
-.quote-item {
-  margin-bottom: 12px;
-  padding: 10px;
-  background: #ffffff;
-  border: 1px solid #e2e6ec;
-  border-radius: 6px;
-}
-
-.quote-item:last-child {
-  margin-bottom: 0;
-}
-
-.quote-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 6px;
-}
-
-.quote-agent {
-  font-size: 11px;
-  font-weight: 600;
-  color: #4f9cf9;
-}
-
-.quote-turn {
-  font-size: 10px;
-  color: #8896ab;
-  background: #edf0f4;
-  padding: 2px 6px;
-  border-radius: 3px;
-}
-
-.quote-content {
-  font-size: 11px;
-  color: #5a6577;
-  line-height: 1.6;
-  white-space: pre-wrap;
-}
-
-.per-agent-section {
-  margin-top: 12px;
-}
-
-.agent-scores {
-  margin-bottom: 12px;
-  padding: 8px;
-  background: #ffffff;
-  border: 1px solid #e2e6ec;
-  border-radius: 6px;
-}
-
-.agent-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: #4f9cf9;
-  margin-bottom: 6px;
-}
-
-.agent-score-row {
-  display: flex;
-  align-items: center;
-  padding: 4px 0;
-  gap: 8px;
-  font-size: 11px;
-}
-
-.agent-score-dimension {
-  color: #8896ab;
-  min-width: 60px;
-}
-
-.agent-score-value {
-  color: #52c41a;
-  font-weight: 600;
-  min-width: 30px;
-}
-
-.agent-score-comment {
-  flex: 1;
-  color: #5a6577;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: help;
 }
 
 .abstraction-list {

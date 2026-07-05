@@ -8,6 +8,13 @@
       </div>
 
       <div class="toolbar-filters">
+        <label class="filter-check cache-toggle" :title="debugStore.explicitCacheEnabled ? '显式缓存已开启：稳定前缀内容会被缓存，命中时 Token 费用降 90%' : '显式缓存已关闭'">
+          <input type="checkbox" v-model="debugStore.explicitCacheEnabled" />
+          显式缓存
+        </label>
+        <span v-if="debugStore.totalCachedTokens > 0" class="cache-stats" title="缓存命中 Token 累计">
+          cache: {{ formatNumber(debugStore.totalCachedTokens) }}
+        </span>
         <input
           v-model="filterKeyword"
           class="filter-input"
@@ -51,6 +58,9 @@
           <span class="tokens" v-if="call.token_usage">
             tokens: {{ call.token_usage.total_tokens || (call.token_usage.input_tokens + call.token_usage.output_tokens) || '-' }}
           </span>
+          <span class="cache-hit" v-if="call.cache_info && call.cache_info.cached_tokens">
+            cache: +{{ formatNumber(call.cache_info.cached_tokens) }}
+          </span>
           <span class="tool-calls" v-if="call.tool_calls_count">
             tool_calls: {{ call.tool_calls_count }}
           </span>
@@ -70,6 +80,8 @@
               <div><label>request_id</label><span>{{ call.request_id || '-' }}</span></div>
               <div><label>messages_count</label><span>{{ call.messages_count ?? '-' }}</span></div>
               <div><label>response_length</label><span>{{ call.response_length ?? '-' }}</span></div>
+              <div><label>cached_tokens</label><span>{{ call.cache_info?.cached_tokens || 0 }}</span></div>
+              <div><label>cache_creation</label><span>{{ call.cache_info?.cache_creation_input_tokens || 0 }}</span></div>
             </div>
           </div>
 
@@ -189,6 +201,12 @@ function formatContent(c) {
   if (typeof c === 'string') return c
   try { return JSON.stringify(c, null, 2) } catch { return String(c) }
 }
+
+function formatNumber(num) {
+  if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M'
+  if (num >= 1000) return (num / 1000).toFixed(1) + 'K'
+  return num.toString()
+}
 </script>
 
 <style scoped>
@@ -250,6 +268,21 @@ function formatContent(c) {
   cursor: pointer;
 }
 .filter-check input { accent-color: #faad14; }
+
+.cache-toggle { font-weight: 500; color: #1a202c; }
+.cache-toggle input { accent-color: #52c41a; }
+.cache-stats {
+  font-size: 11px;
+  color: #52c41a;
+  font-weight: 600;
+  padding: 2px 6px;
+  background: #edf7ee;
+  border-radius: 3px;
+}
+.cache-hit {
+  color: #52c41a;
+  font-weight: 500;
+}
 
 .btn {
   padding: 5px 12px;

@@ -128,13 +128,14 @@ class KnowledgeGraphService:
             lines.append(prompt_config.GRAPH_SUMMARY_CONCLUSIONS_COUNT.format(count=len(conclusion_nodes)))
             for node in conclusion_nodes:
                 votes_str = prompt_config.GRAPH_SUMMARY_VOTES_SUFFIX.format(votes=node.votes) if node.votes is not None else ""
-                lines.append(f"  - {node.label}{votes_str}")
+                lines.append(f"  - {node.label}{votes_str}\n    详情: {node.description or node.label}")
 
         return "\n".join(lines)
 
     async def add_node_from_tool(
         self,
-        content: str,
+        label: str,
+        description: str,
         parent_ids: List[str],
         source_agent: str = "agent",
         raw_quote: str = "",
@@ -158,8 +159,8 @@ class KnowledgeGraphService:
         node = GraphNode(
             id=node_id,
             type="subtopic",
-            label=content,
-            description=content,
+            label=label,
+            description=description or label,
             created_at=datetime.now().isoformat(),
             content_type="summary",
             parent_ids=valid_parent_ids,

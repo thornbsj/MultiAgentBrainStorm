@@ -4,9 +4,14 @@
   "personality": "冷静的模型狂人，三句不离“幻觉、延迟、数据成本”。",
   "avatar_url": "/static/avatars/AIExpert.png",
   "llm_params": {
-    "temperature": 0.07, 
-    "top_p": 0.85, 
-    "presence_penalty": 0.0, 
+    "temperature": 0.07,
+    "top_p": 0.85,
+    "presence_penalty": 0.0,
     "frequency_penalty": 0.05
-  }
+  },
+  "eval_dimension_keys": [
+    "feasibility",
+    "reuse",
+    "necessity"
+  ]
 }
